@@ -1,5 +1,38 @@
 # Handoff: handler rebuild
 
+## 2026-11-30 Codex usage, compaction, context block, memory reminder (not deployed)
+
+- **Branch `feat/codex-memory`** (on `fix/chat-ui-regressions`). Not deployed. No schema
+  change; rollback is the previous release.
+- **A. Per-run Codex usage.** On a resumed session `turn.completed.usage` is the
+  session's cumulative total, so `runs.usage`/`cost_usd` overcounted (about 9x on one
+  thread). `harness/codex.py` now notes where the session's rollout files end before
+  the run and reads what the run appended: one USAGE event per model call from
+  `token_usage_record` (by `response_id`, compaction requests included), else from
+  `token_count.last_token_usage` (repeats with an unchanged total skipped); each is
+  `single_request`, so calls past 272k input get long-context prices. Failing that,
+  the reported total minus the session's total before the run; failing that (no
+  rollout), the reported usage with a WARNING. The last event carries `rate_limits`
+  (plan, used percent per window), stored in the LLM step's data and the usage
+  record's metadata. Log: `codex usage` (source, calls, tokens, rate limits, context
+  window, last input tokens, compacted).
+- **B. Earlier compaction.** `efficiency.codex_auto_compact_tokens` (default
+  **150000**; 0/empty: not passed) → `-c model_auto_compact_token_limit=<n>`.
+  `HANDLER_CODEX_AUTO_COMPACT_TOKENS` overrides it host-wide (0: never pass).
+- **C. Codex gets `<handler_context>`.** Same split as openai_agents
+  ([context-reuse.md](context-reuse.md)): AGENTS.md holds stable instructions only;
+  the block is prepended to the turn on a session's first turn and on change.
+  Codex compaction (rollout `compacted` line) clears `threads.context_hash`.
+- **D. Memory save reminder.** One hidden follow-up turn after a run that did work
+  without saving memory ([memory-kinds.md](memory-kinds.md), "Memory save
+  reminder"). Settings `memory.save_nudge` (true) and `memory.save_nudge_thread_types`
+  (`["chat"]`). Log: `memory nudge` with `saved`.
+- **Watch after deploy:** `codex usage` lines with `source=rollout` (a
+  `source=reported` WARNING on resumed sessions means the rollout wasn't found);
+  per-run input tokens back to the hundreds of thousands, not millions; compactions
+  near 150k; `memory nudge` with `saved=true` on chat runs; chat replies still
+  arriving before the reminder finishes.
+
 ## 2026-11-23 shared runtime Release 4 (Handler v68)
 
 - **Handler v68** (branch `release/shared-runtime-r4` at `8f1913a`: `main` `09a2bd8` +

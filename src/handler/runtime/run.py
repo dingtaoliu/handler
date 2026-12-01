@@ -370,6 +370,8 @@ class RunPlan:
     # The per-run <handler_context> block for a harness that takes it as an
     # input item ("" when the harness gets it inside `instructions`, or none).
     context: str = ""
+    auto_compact_tokens: int | None = None  # Codex only
+    memory_nudge: bool = False  # this thread type gets the memory save reminder
 
 
 class _RunRecorder(StepRecorder):
@@ -760,6 +762,7 @@ class RunExecutor:
                 bounded_task_models=plan.bounded_task_models,
                 prompt_cache_key=plan.prompt_cache_key,
                 context=_context_to_send(thread, plan.context, session_id),
+                auto_compact_tokens=plan.auto_compact_tokens,
             )
             try:
                 final_text, compacted = await self._stream(
@@ -777,12 +780,23 @@ class RunExecutor:
                 # the reply path: a per-run sync added minutes to every message.
                 self.workspace_sync.mark_dirty(slug)
 
+            committed = False
+            if plan.memory_nudge and _needs_memory_nudge(transcript[len(inputs):]):
+                # Commit the reply first, so the person sees it while the agent
+                # updates memory; the run finishes after the reminder turn.
+                if not await self.store.add_messages(lease, transcript):
+                    raise LeaseLost(thread.key)
+                committed = True
+                self._publish(thread.key, run.id, "run_event",
+                              {"kind": "reply_committed", "data": {}})
+                compacted = await self._memory_nudge(
+                    thread, run, harness, req, recorder, plan) or compacted
             await self._record_context(lease, thread, "" if compacted else plan.context)
             usage, cost = recorder.totals()
             run.status, run.usage, run.cost_usd, run.finished_at = (
                 RunStatus.COMPLETED, usage, cost, utcnow())
             ok = (
-                await self.store.add_messages(lease, transcript)
+                (committed or await self.store.add_messages(lease, transcript))
                 and await self.store.finish_run(lease, run)
                 and await self.store.complete(lease, run.id, run.trigger_event_ids)
             )
@@ -808,6 +822,51 @@ class RunExecutor:
         finally:
             if mcp_token is not None and self.tokens is not None:
                 self.tokens.revoke(mcp_token)
+
+    async def _memory_nudge(self, thread: Thread, run: Run, harness: Harness,
+                            req: RunRequest, recorder: _RunRecorder, plan: RunPlan) -> bool:
+        """One hidden follow-up turn asking the agent to save durable memory.
+
+        Same session, run id and MCP token, so memory writes go through the
+        gateway as usual. Its usage and tool calls are recorded on the run; its
+        text is not (no transcript message, step or bus event), so it never
+        reaches the person. Failures are logged and never fail the run.
+        Returns whether the harness compacted the session during the turn.
+        """
+        session_id = thread.session_id
+        if not session_id:
+            return False
+        nudge = replace(
+            req, prompt=MEMORY_NUDGE_PROMPT, session_id=session_id, images=[],
+            context=None, fresh_session=False, repair_session=False,
+            limits=replace(req.limits, timeout_seconds=min(
+                MEMORY_NUDGE_TIMEOUT_SECONDS, plan.timeout_seconds)))
+        saved, tools, compacted, error = False, [], False, None
+        before = recorder.totals()[0]
+        try:
+            async for ev in harness.run(nudge):
+                if ev.kind in (RunEventKind.USAGE, RunEventKind.TOOL_STARTED,
+                               RunEventKind.TOOL_FINISHED):
+                    await recorder.on_event(ev)
+                if ev.kind is RunEventKind.TOOL_FINISHED:
+                    name = _tool_basename(ev.data.get("tool"))
+                    tools.append(name)
+                    ok = not ev.data.get("is_error") and ev.data.get("status") in (
+                        None, "completed", "ok", "success")
+                    saved = saved or (ok and name in MEMORY_WRITE_TOOLS)
+                elif ev.kind is RunEventKind.FINAL:
+                    compacted = bool(ev.data.get("compacted"))
+        except (asyncio.CancelledError, LeaseLost):
+            raise
+        except Exception as exc:  # noqa: BLE001 - the run's reply is already committed
+            error = f"{type(exc).__name__}: {exc}"[:300]
+        usage = recorder.totals()[0]
+        logger.info("memory nudge", extra={
+            "run_id": run.id, "thread_key": thread.key, "harness": harness.name,
+            "saved": saved, "tools": tools, "error": error,
+            "input_tokens": usage.input_tokens - before.input_tokens,
+            "output_tokens": usage.output_tokens - before.output_tokens})
+        return compacted
 
     async def _attachments(self, events: list[Event], workspace: Path
                            ) -> tuple[list[Path], list[str]]:
@@ -1072,7 +1131,9 @@ class RunExecutor:
         if self.settings is None:
             plan.model = override_model or plan.model
             plan.reasoning_effort = override_effort or plan.reasoning_effort
-            _plan_prompt_cache(plan, EfficiencySettings().model_dump(), plan.instructions,
+            defaults = EfficiencySettings().model_dump()
+            plan.auto_compact_tokens = defaults["codex_auto_compact_tokens"]
+            _plan_prompt_cache(plan, defaults, plan.instructions,
                                tools=self.config.available_tools, harness=thread.harness)
             return plan
         threads, _ = await self.settings.get("threads")
@@ -1087,6 +1148,11 @@ class RunExecutor:
         plan.timeout_seconds = float(limits.get("run_timeout_seconds", plan.timeout_seconds))
         plan.max_attempts = int(limits.get("max_attempts", plan.max_attempts))
         efficiency, _ = await self.settings.get("efficiency")
+        plan.auto_compact_tokens = efficiency.get("codex_auto_compact_tokens")
+        memory, _ = await self.settings.get("memory")
+        plan.memory_nudge = bool(memory.get("save_nudge")
+                                 and str(thread.type) in (memory.get("save_nudge_thread_types")
+                                                          or []))
         plan.fresh_session = bool(efficiency["fresh_automation_sessions"]
                                   and str(thread.type) == "automation"
                                   and any(e.type == "automation.fired" for e in events or [])
@@ -1197,6 +1263,46 @@ def _plan_prompt_cache(plan: RunPlan, efficiency: dict, instructions: str, *,
             tools = {*tools, "bounded_model_task"}
         plan.prompt_cache_key = prompt_cache_key(instructions, tools=tools,
                                                  model=plan.model, harness=harness)
+
+
+MEMORY_NUDGE_PROMPT = (
+    "Before finishing: update memory with anything durable from this work (project "
+    "location and state, decisions, the user's preferences, open items) using memory_save "
+    "/ memory_rewrite; prefer updating an existing topic. If nothing is worth keeping, "
+    "save nothing. Reply with only DONE.")
+MEMORY_NUDGE_TIMEOUT_SECONDS = 180.0
+MEMORY_WRITE_TOOLS = frozenset({"memory_save", "memory_rewrite"})
+# Calls that are not "work" for the reminder: memory itself and housekeeping.
+_NOT_WORK_TOOLS = frozenset({"thread_set_title", "task_get_outcome", "ask_user"})
+
+
+def _tool_basename(name: Any) -> str:
+    """`handler/memory_save`, `handler__memory_save` or `memory_save` -> memory_save."""
+    return re.split(r"/|__", str(name or ""))[-1]
+
+
+def _needs_memory_nudge(produced: list[Message]) -> bool:
+    """Whether a completed turn did work without saving memory.
+
+    Work: any command, file change or tool call other than memory tools and
+    housekeeping (titles, outcome lookups, questions). No reminder when the
+    turn already called memory_save / memory_rewrite, or left an approval or a
+    question waiting (the task is still in progress).
+    """
+    worked = False
+    for message in produced:
+        for block in message.blocks:
+            kind = block.get("type")
+            if kind in ("approval_request", "question_request"):
+                return False
+            if kind != "tool_call":
+                continue
+            name = _tool_basename(block.get("name"))
+            if name in MEMORY_WRITE_TOOLS:
+                return False
+            if not name.startswith("memory_") and name not in _NOT_WORK_TOOLS:
+                worked = True
+    return worked
 
 
 def _context_to_send(thread: Thread, context: str, session_id: str | None) -> str | None:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import stat
 import sys
@@ -12,7 +13,10 @@ from pathlib import Path
 import pytest
 
 from handler.runtime.harness.base import HarnessError, McpServerSpec, RunEventKind, RunLimits, RunRequest
-from handler.runtime.harness.codex import SHELL_ENV_EXCLUDE, CodexHarness, _toml, codex_binary
+from handler.runtime.harness.codex import (
+    SHELL_ENV_EXCLUDE, CodexHarness, RolloutMark, _toml, codex_binary, rollout_delta,
+    rollout_mark,
+)
 from handler.runtime.types import TokenUsage
 
 FIXTURES = Path(__file__).parents[1] / "fixtures" / "codex"
@@ -39,6 +43,11 @@ def fake_codex(tmp_path):
         "if os.environ.get('STDERR_BYTES'):\n"
         "    sys.stderr.write('x' * int(os.environ['STDERR_BYTES']) + 'STDERR_END')\n"
         "    sys.stderr.flush()\n"
+        "if os.environ.get('ROLLOUT_APPEND'):\n"
+        "    target = Path(os.environ['ROLLOUT_TARGET'])\n"
+        "    target.parent.mkdir(parents=True, exist_ok=True)\n"
+        "    with target.open('ab') as f:\n"
+        "        f.write(Path(os.environ['ROLLOUT_APPEND']).read_bytes())\n"
         "sys.stdout.buffer.write(Path(os.environ['FIXTURE']).read_bytes())\n"
         "sys.stdout.buffer.flush()\n"
         "if os.environ.get('CLOSE_STDOUT'):\n"
@@ -639,3 +648,200 @@ def test_mcp_error_and_command_failure_cannot_appear_completed():
     event = _event({"type": "item.completed", "item": {"id": "bad", "type": "command_execution",
         "command": "false", "status": "completed", "exit_code": 1}}, None)
     assert event.data["status"] == "error"
+
+
+# --- Per-run usage from the session rollout, compaction, context, compact limit ---
+
+ROLLOUT_DIR = ("sessions", "2026", "11", "30")
+ROLLOUT_NAME = f"rollout-2026-11-30T10-00-00-{SESSION_ID}.jsonl"
+
+
+def usage(inp, cached=0, out=0, reasoning=0):
+    return {"input_tokens": inp, "cached_input_tokens": cached, "cache_write_input_tokens": 0,
+            "output_tokens": out, "reasoning_output_tokens": reasoning,
+            "total_tokens": inp + out}
+
+
+RATE_LIMITS = {"limit_id": "codex", "primary": {"used_percent": 12.0, "window_minutes": 300,
+                                                 "resets_at": 1795306184},
+               "secondary": {"used_percent": 40.0, "window_minutes": 10080,
+                             "resets_at": 1795369343},
+               "plan_type": "pro", "rate_limit_reached_type": None}
+
+
+def token_count(total, last, rate_limits=RATE_LIMITS):
+    return {"type": "event_msg", "payload": {"type": "token_count", "info": {
+        "total_token_usage": total, "last_token_usage": last,
+        "model_context_window": 475000}, "rate_limits": rate_limits}}
+
+
+def record(response_id, call):
+    return {"type": "token_usage_record", "payload": {
+        "session_id": SESSION_ID, "response_id": response_id, "usage": call}}
+
+
+def write_lines(path, objects, mode="w"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open(mode) as f:
+        f.write("".join(json.dumps(o) + "\n" for o in objects))
+
+
+# The session before this run: cumulative 1,000,000 input over many calls.
+EARLIER = [
+    {"type": "session_meta", "payload": {"id": SESSION_ID}},
+    record("resp_old", usage(400_000, 390_000, 900)),
+    token_count(usage(1_000_000, 950_000, 5_000), usage(400_000, 390_000, 900)),
+]
+# This run: two calls, a compaction request, a duplicate token_count.
+THIS_RUN = [
+    {"type": "turn_context", "payload": {}},
+    record("resp_a", usage(150_000, 140_000, 300, 100)),
+    token_count(usage(1_150_000, 1_090_000, 5_300, 100), usage(150_000, 140_000, 300, 100)),
+    token_count(usage(1_150_000, 1_090_000, 5_300, 100), usage(150_000, 140_000, 300, 100)),
+    record("resp_compact", usage(160_000, 0, 2_000)),
+    {"type": "compacted", "payload": {"message": "", "replacement_history": []}},
+    record("resp_b", usage(20_000, 10_000, 50)),
+    token_count(usage(1_170_000, 1_100_000, 5_350, 100), usage(20_000, 10_000, 50)),
+]
+# What `codex exec --json` reports for the resumed run: the session's cumulative total.
+CUMULATIVE = {"input_tokens": 1_330_000, "cached_input_tokens": 1_100_000,
+              "cache_write_input_tokens": 0, "output_tokens": 7_350,
+              "reasoning_output_tokens": 100}
+STREAM = [
+    {"type": "thread.started", "thread_id": SESSION_ID},
+    {"type": "turn.started"},
+    {"type": "item.completed", "item": {"id": "m", "type": "agent_message", "text": "done"}},
+    {"type": "turn.completed", "usage": CUMULATIVE},
+]
+
+
+def rollout_path(home):
+    return home.joinpath(*ROLLOUT_DIR, ROLLOUT_NAME)
+
+
+def arrange(req, tmp_path, run_lines, *, earlier=EARLIER):
+    path = rollout_path(req.home)
+    if earlier is not None:
+        write_lines(path, earlier)
+    appended = tmp_path / "append.jsonl"
+    write_lines(appended, run_lines)
+    req.env.update(ROLLOUT_APPEND=str(appended), ROLLOUT_TARGET=str(path))
+    return custom_output(req, tmp_path, STREAM)
+
+
+def test_rollout_delta_prefers_usage_records_and_reads_limits(tmp_path):
+    path = rollout_path(tmp_path)
+    write_lines(path, EARLIER)
+    mark = rollout_mark(tmp_path, SESSION_ID)
+    assert mark.total == TokenUsage(1_000_000, 950_000, 0, 5_000, 0)
+    write_lines(path, THIS_RUN, mode="a")
+    delta = rollout_delta(tmp_path, SESSION_ID, mark)
+    assert [c for c, _ in delta.calls] == ["resp_a", "resp_compact", "resp_b"]
+    assert sum((u for _, u in delta.calls), TokenUsage()).input_tokens == 330_000
+    assert delta.compacted
+    assert delta.rate_limits == {
+        "plan_type": "pro",
+        "primary": {"used_percent": 12.0, "window_minutes": 300, "resets_at": 1795306184},
+        "secondary": {"used_percent": 40.0, "window_minutes": 10080, "resets_at": 1795369343}}
+    assert delta.context_window == 475000 and delta.last_input_tokens == 20_000
+
+
+def test_rollout_delta_falls_back_to_token_counts_without_duplicates(tmp_path):
+    path = rollout_path(tmp_path)
+    write_lines(path, [line for line in EARLIER if line["type"] != "token_usage_record"])
+    mark = rollout_mark(tmp_path, SESSION_ID)
+    write_lines(path, [line for line in THIS_RUN if line["type"] != "token_usage_record"],
+                mode="a")
+    delta = rollout_delta(tmp_path, SESSION_ID, mark)
+    # The repeated token_count (same total) is not a second call.
+    assert [u.input_tokens for _, u in delta.calls] == [150_000, 20_000]
+
+
+def test_new_session_reads_the_whole_file(tmp_path):
+    write_lines(rollout_path(tmp_path), THIS_RUN)
+    delta = rollout_delta(tmp_path, SESSION_ID, RolloutMark())
+    assert len(delta.calls) == 3
+
+
+async def test_resumed_run_records_only_its_own_calls(fake_codex, request_for, tmp_path):
+    req = arrange(request_for(session_id=SESSION_ID), tmp_path, THIS_RUN)
+    events = [ev async for ev in CodexHarness(fake_codex, default_model="m").run(req)]
+    usage_events = [ev for ev in events if ev.kind is RunEventKind.USAGE]
+    assert [ev.usage.input_tokens for ev in usage_events] == [150_000, 160_000, 20_000]
+    assert all(ev.data["single_request"] for ev in usage_events)
+    assert [ev.data["request_id"] for ev in usage_events] == [
+        "codex:resp_a", "codex:resp_compact", "codex:resp_b"]
+    assert "rate_limits" in usage_events[-1].data and "rate_limits" not in usage_events[0].data
+    assert usage_events[-1].data["rate_limits"]["secondary"]["used_percent"] == 40.0
+    final = events[-1]
+    assert final.kind is RunEventKind.FINAL and final.data["compacted"] is True
+
+
+async def test_cumulative_delta_when_the_rollout_has_no_calls(fake_codex, request_for, tmp_path):
+    req = arrange(request_for(session_id=SESSION_ID), tmp_path,
+                  [{"type": "turn_context", "payload": {}}])
+    events = [ev async for ev in CodexHarness(fake_codex, default_model="m").run(req)]
+    usage_event, = [ev for ev in events if ev.kind is RunEventKind.USAGE]
+    assert usage_event.usage == TokenUsage(330_000, 150_000, 0, 2_350, 100)
+    assert usage_event.data["metering_quality"] == "codex_cumulative_delta"
+    assert "compacted" not in events[-1].data
+
+
+async def test_missing_rollout_falls_back_with_a_warning(fake_codex, request_for, tmp_path,
+                                                         caplog):
+    req = custom_output(request_for(session_id=SESSION_ID), tmp_path, STREAM)
+    with caplog.at_level(logging.WARNING, logger="handler.runtime.harness.codex"):
+        events = [ev async for ev in CodexHarness(fake_codex, default_model="m").run(req)]
+    usage_event, = [ev for ev in events if ev.kind is RunEventKind.USAGE]
+    assert usage_event.usage.input_tokens == 1_330_000
+    assert usage_event.data == {"model": "m"}
+    assert "cumulative" in caplog.text
+
+
+async def test_new_session_without_rollout_is_unchanged(fake_codex, request_for, tmp_path,
+                                                        caplog):
+    req = custom_output(request_for(), tmp_path, STREAM)
+    with caplog.at_level(logging.WARNING, logger="handler.runtime.harness.codex"):
+        events = [ev async for ev in CodexHarness(fake_codex, default_model="m").run(req)]
+    usage_event, = [ev for ev in events if ev.kind is RunEventKind.USAGE]
+    assert usage_event.usage.input_tokens == 1_330_000
+    assert "cumulative" not in caplog.text
+
+
+async def test_new_session_uses_its_new_rollout(fake_codex, request_for, tmp_path):
+    req = arrange(request_for(), tmp_path, THIS_RUN, earlier=None)
+    events = [ev async for ev in CodexHarness(fake_codex, default_model="m").run(req)]
+    assert sum(ev.usage.input_tokens for ev in events
+               if ev.kind is RunEventKind.USAGE) == 330_000
+
+
+async def test_compaction_event_in_the_json_stream(fake_codex, request_for, tmp_path):
+    stream = [*STREAM[:2], {"type": "item.completed",
+                            "item": {"id": "c", "type": "context_compaction"}}, *STREAM[2:]]
+    req = custom_output(request_for(), tmp_path, stream)
+    events = [ev async for ev in CodexHarness(fake_codex).run(req)]
+    assert events[-1].data["compacted"] is True
+
+
+def test_auto_compact_limit_argv(request_for):
+    req = request_for(auto_compact_tokens=150_000)
+    argv = CodexHarness("codex-test")._argv(req)
+    i = argv.index("model_auto_compact_token_limit=150000")
+    assert argv[i - 1] == "-c"
+    for harness, value in ((CodexHarness("codex-test"), 0),
+                           (CodexHarness("codex-test"), None),
+                           (CodexHarness("codex-test", auto_compact_tokens=0), 150_000)):
+        argv = harness._argv(request_for(auto_compact_tokens=value))
+        assert not any(a.startswith("model_auto_compact_token_limit") for a in argv)
+    # The environment override wins over the setting.
+    argv = CodexHarness("codex-test", auto_compact_tokens=90_000)._argv(
+        request_for(auto_compact_tokens=150_000))
+    assert "model_auto_compact_token_limit=90000" in argv
+
+
+def test_context_block_is_prepended_to_the_turn(request_for):
+    req = request_for(session_id=SESSION_ID, context="<handler_context>\nidx\n</handler_context>")
+    argv = CodexHarness("codex-test")._argv(req)
+    assert argv[-1] == "<handler_context>\nidx\n</handler_context>\n\nPlease do the work"
+    assert argv[-3:-1] == ["resume", SESSION_ID]
+    assert CodexHarness("codex-test")._argv(request_for())[-1] == "Please do the work"

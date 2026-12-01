@@ -9,6 +9,7 @@ import shutil
 import signal
 import tempfile
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator
 
@@ -176,6 +177,174 @@ def _event(raw: dict[str, Any], model: str | None) -> RunEvent | None:
     return None
 
 
+# --- Session rollout files -------------------------------------------------
+#
+# `turn.completed.usage` on a resumed session is the session's cumulative total,
+# not this run's. Codex's rollout file (<CODEX_HOME>/sessions/YYYY/MM/DD/
+# rollout-<ts>-<session_id>.jsonl) records every model call: a top-level
+# `token_usage_record` per response (with its response_id, including the
+# compaction request) and `event_msg` `token_count` events (cumulative
+# `total_token_usage`, per-call `last_token_usage`, `rate_limits`). A top-level
+# `compacted` line marks an auto-compaction. A run's usage is what the files
+# gained during the run.
+
+
+def _usage_of(value: Any) -> TokenUsage | None:
+    if not isinstance(value, dict):
+        return None
+    try:
+        return TokenUsage(
+            input_tokens=int(value.get("input_tokens") or 0),
+            cached_input_tokens=int(value.get("cached_input_tokens") or 0),
+            cache_write_tokens=int(value.get("cache_write_input_tokens") or 0),
+            output_tokens=int(value.get("output_tokens") or 0),
+            reasoning_tokens=int(value.get("reasoning_output_tokens") or 0),
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def _minus(a: TokenUsage, b: TokenUsage) -> TokenUsage | None:
+    """a - b, or None when any field would go negative (not a cumulative pair)."""
+    out = TokenUsage(a.input_tokens - b.input_tokens,
+                     a.cached_input_tokens - b.cached_input_tokens,
+                     a.cache_write_tokens - b.cache_write_tokens,
+                     a.output_tokens - b.output_tokens,
+                     a.reasoning_tokens - b.reasoning_tokens)
+    return None if min(vars(out).values()) < 0 else out
+
+
+def rollout_files(home: Path, session_id: str) -> list[Path]:
+    root = home / "sessions"
+    if not session_id or not root.is_dir():
+        return []
+    return sorted(p for p in root.rglob(f"rollout-*-{session_id}.jsonl") if p.is_file())
+
+
+def _last_total(path: Path) -> TokenUsage | None:
+    """The newest `token_count.info.total_token_usage` in a rollout file."""
+    data = path.read_bytes()
+    for line in reversed(data.splitlines()):
+        if b'"token_count"' not in line:
+            continue
+        try:
+            raw = json.loads(line)
+        except ValueError:
+            continue
+        payload = raw.get("payload") if isinstance(raw, dict) else None
+        info = payload.get("info") if isinstance(payload, dict) else None
+        if isinstance(info, dict) and (total := _usage_of(info.get("total_token_usage"))):
+            return total
+    return None
+
+
+@dataclass
+class RolloutMark:
+    """Where the session's rollout files ended before a run."""
+
+    sizes: dict[Path, int] = field(default_factory=dict)
+    total: TokenUsage | None = None  # cumulative session usage before the run
+
+
+def rollout_mark(home: Path, session_id: str | None) -> RolloutMark:
+    mark = RolloutMark()
+    if not session_id:
+        return mark
+    for path in rollout_files(home, session_id):
+        mark.sizes[path] = path.stat().st_size
+        mark.total = _last_total(path) or mark.total
+    return mark
+
+
+@dataclass
+class RolloutDelta:
+    """What a run added to its session's rollout files."""
+
+    calls: list[tuple[str, TokenUsage]] = field(default_factory=list)  # (call id, usage)
+    compacted: bool = False
+    rate_limits: dict[str, Any] | None = None
+    context_window: int | None = None
+    last_input_tokens: int | None = None
+
+
+def _rate_limits(value: Any) -> dict[str, Any] | None:
+    """The subscription quota summary: plan and used percent per window."""
+    if not isinstance(value, dict):
+        return None
+    out: dict[str, Any] = {"plan_type": value.get("plan_type")}
+    for window in ("primary", "secondary"):
+        entry = value.get(window)
+        if isinstance(entry, dict):
+            out[window] = {k: entry.get(k) for k in ("used_percent", "window_minutes",
+                                                      "resets_at")}
+    if value.get("rate_limit_reached_type"):
+        out["reached"] = value["rate_limit_reached_type"]
+    return out
+
+
+def rollout_delta(home: Path, session_id: str, mark: RolloutMark) -> RolloutDelta:
+    """Read what the run appended (new files are read whole)."""
+    delta = RolloutDelta()
+    records: list[tuple[str, TokenUsage]] = []
+    counts: list[tuple[str, TokenUsage]] = []
+    seen: set[str] = set()
+    previous = mark.total
+    for path in rollout_files(home, session_id):
+        start = mark.sizes.get(path, 0)
+        with path.open("rb") as f:
+            f.seek(start)
+            data = f.read()
+        offset = start
+        for line in data.splitlines(keepends=True):
+            at, offset = offset, offset + len(line)
+            if b'"token_' not in line and b"compact" not in line:
+                continue
+            try:
+                raw = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(raw, dict):
+                continue
+            payload = raw.get("payload")
+            if not isinstance(payload, dict):
+                payload = {}
+            kind = raw.get("type")
+            if kind == "compacted" or payload.get("type") == "context_compacted":
+                delta.compacted = True
+            elif kind == "token_usage_record":
+                usage = _usage_of(payload.get("usage"))
+                call_id = str(payload.get("response_id") or f"{path.name}:{at}")
+                if usage is not None and call_id not in seen:
+                    seen.add(call_id)
+                    records.append((call_id, usage))
+            elif payload.get("type") == "token_count":
+                delta.rate_limits = _rate_limits(payload.get("rate_limits")) or delta.rate_limits
+                info = payload.get("info")
+                if not isinstance(info, dict):
+                    continue
+                if isinstance(info.get("model_context_window"), int):
+                    delta.context_window = info["model_context_window"]
+                total, last = (_usage_of(info.get("total_token_usage")),
+                               _usage_of(info.get("last_token_usage")))
+                # A repeated event (e.g. a rate-limit update) carries the same total.
+                if total is not None and total != previous and last is not None:
+                    counts.append((f"{path.name}:{at}", last))
+                    delta.last_input_tokens = last.input_tokens
+                previous = total or previous
+    # token_usage_record covers every response, compaction requests included;
+    # older Codex versions only write token_count.
+    delta.calls = records or counts
+    return delta
+
+
+def _mentions_compaction(raw: dict[str, Any]) -> bool:
+    """A --json event reporting a context compaction (if Codex ever emits one)."""
+    kinds = [raw.get("type")]
+    if isinstance(raw.get("item"), dict):
+        kinds.append(raw["item"].get("type"))
+    return any(isinstance(k, str) and "compact" in k for k in kinds)
+
+
 async def _drain_stderr(stream: asyncio.StreamReader, tail: bytearray) -> None:
     while chunk := await stream.read(_STDERR_BYTES):
         tail.extend(chunk)
@@ -232,6 +401,7 @@ class CodexHarness:
         extra_args: list[str] | None = None,
         env_allowlist: tuple[str, ...] | list[str] = DEFAULT_ENV_ALLOWLIST,
         environment: dict[str, str] | None = None,
+        auto_compact_tokens: int | None = None,
     ) -> None:
         if sandbox not in SANDBOX_MODES:
             raise ValueError(f"sandbox must be one of {SANDBOX_MODES}, got {sandbox!r}")
@@ -253,6 +423,9 @@ class CodexHarness:
         self.extra_args = list(extra_args or [])
         self.environment = dict(os.environ if environment is None else environment)
         self.env_allowlist = tuple(env_allowlist)
+        # HANDLER_CODEX_AUTO_COMPACT_TOKENS: overrides the run's setting when set
+        # (0: never pass a limit; Codex then compacts near its own default).
+        self.auto_compact_tokens = auto_compact_tokens
         self._processes: dict[str, asyncio.subprocess.Process] = {}
         self._catalog: list[dict] | None = None
         self._catalog_retry_at = 0.0
@@ -328,11 +501,17 @@ class CodexHarness:
             argv.extend(["-m", model])
         if effort := req.reasoning_effort or self.default_reasoning_effort:
             argv.extend(["-c", f"model_reasoning_effort={effort}"])
+        compact = (self.auto_compact_tokens if self.auto_compact_tokens is not None
+                   else req.auto_compact_tokens)
+        if compact:
+            argv.extend(["-c", f"model_auto_compact_token_limit={int(compact)}"])
         argv.extend(_mcp_args(req.mcp_servers))
         argv.extend(self.extra_args)
         if req.session_id:
             argv.extend(["resume", req.session_id])
-        argv.append(req.prompt)
+        # The <handler_context> block (memory index, linked memory, speaker) rides
+        # on the turn: Codex reads AGENTS.md only when a session starts.
+        argv.append(f"{req.context}\n\n{req.prompt}" if req.context else req.prompt)
         return argv
 
     def _prepare(self, req: RunRequest) -> dict[str, str]:
@@ -373,10 +552,14 @@ class CodexHarness:
         session_id = req.session_id
         text = ""
         completed = None
+        usage_event: RunEvent | None = None
+        mark: RolloutMark | None = None
+        stream_compacted = False
         error_emitted = False
         try:
             async with asyncio.timeout(req.limits.timeout_seconds):
                 env = self._prepare(req)
+                mark = await self._mark(req)
                 process = await asyncio.create_subprocess_exec(
                     *self._argv(req), env=env, start_new_session=True,
                     # Codex reads stdin when it isn't a TTY; an inherited open pipe
@@ -396,6 +579,8 @@ class CodexHarness:
                     if not isinstance(raw, dict):
                         logger.debug("Skipping non-object Codex JSON line: %r", raw)
                         continue
+                    if _mentions_compaction(raw):
+                        stream_compacted = True
                     ev = _event(raw, req.model or self.default_model)
                     if ev is None:
                         continue
@@ -404,7 +589,10 @@ class CodexHarness:
                     elif ev.kind == RunEventKind.ASSISTANT_TEXT:
                         text = ev.data["text"]
                     elif ev.kind == RunEventKind.USAGE:
-                        completed = raw
+                        # Held until the process exits: on a resumed session it is
+                        # the session's cumulative total (see _run_usage).
+                        completed, usage_event = raw, ev
+                        continue
                     elif ev.kind == RunEventKind.ERROR:
                         error_emitted = True
                     yield ev
@@ -439,7 +627,82 @@ class CodexHarness:
                 self._processes.pop(req.run_id, None)
             if stderr_task is not None:
                 await asyncio.gather(stderr_task, return_exceptions=True)
-        yield RunEvent(RunEventKind.FINAL, {"text": text, "session_id": session_id}, raw=completed)
+        compacted = stream_compacted
+        if usage_event is not None:
+            events, rollout_compacted = await self._run_usage(req, session_id, mark, usage_event)
+            compacted = compacted or rollout_compacted
+            for ev in events:
+                yield ev
+        final = {"text": text, "session_id": session_id}
+        if compacted:
+            final["compacted"] = True
+        yield RunEvent(RunEventKind.FINAL, final, raw=completed)
+
+    async def _mark(self, req: RunRequest) -> RolloutMark | None:
+        """The resumed session's rollout position; None if it can't be read."""
+        try:
+            return await asyncio.to_thread(rollout_mark, req.home, req.session_id)
+        except OSError as exc:
+            logger.warning("codex rollout unreadable before the run: %s", exc)
+            return None
+
+    async def _run_usage(self, req: RunRequest, session_id: str | None,
+                         mark: RolloutMark | None, reported: RunEvent
+                         ) -> tuple[list[RunEvent], bool]:
+        """This run's USAGE events, and whether Codex compacted the session.
+
+        From the rollout: one event per model call (single_request, so a call
+        past the long-context threshold is priced as one). Failing that, the
+        reported cumulative total minus the total before the run. Failing that
+        (rollout missing or unreadable), the reported usage as it is, with a
+        warning when the session was resumed (it then overcounts).
+        """
+        resumed = bool(req.session_id)
+        delta = None
+        if mark is not None and session_id:
+            try:
+                delta = await asyncio.to_thread(rollout_delta, req.home, session_id, mark)
+            except OSError as exc:
+                logger.warning("codex rollout unreadable after the run: %s", exc)
+        model = reported.data.get("model")
+        assert reported.usage is not None
+        log: dict[str, Any] = {"run_id": req.run_id, "session_id": session_id,
+                               "resumed": resumed,
+                               "reported_input_tokens": reported.usage.input_tokens}
+        if delta is not None and delta.calls:
+            events = []
+            for i, (call_id, usage) in enumerate(delta.calls):
+                data: dict[str, Any] = {"model": model, "single_request": True,
+                                        "request_id": f"codex:{call_id}",
+                                        "metering_quality": "codex_rollout"}
+                if i == len(delta.calls) - 1 and delta.rate_limits:
+                    data["rate_limits"] = delta.rate_limits
+                events.append(RunEvent(RunEventKind.USAGE, data, usage=usage))
+            total = sum((u for _, u in delta.calls), TokenUsage())
+            log.update(source="rollout", model_calls=len(delta.calls),
+                       input_tokens=total.input_tokens, output_tokens=total.output_tokens)
+        elif (resumed and mark is not None and mark.total is not None
+              and (usage := _minus(reported.usage, mark.total)) is not None):
+            data = {"model": model, "metering_quality": "codex_cumulative_delta"}
+            if delta is not None and delta.rate_limits:
+                data["rate_limits"] = delta.rate_limits
+            events = [RunEvent(RunEventKind.USAGE, data, usage=usage, raw=reported.raw)]
+            log.update(source="cumulative_delta", input_tokens=usage.input_tokens,
+                       output_tokens=usage.output_tokens)
+        else:
+            events = [reported]
+            log.update(source="reported", input_tokens=reported.usage.input_tokens,
+                       output_tokens=reported.usage.output_tokens)
+            if resumed:
+                logger.warning("codex usage: no rollout for the resumed session; recording "
+                               "the reported usage, which is the session's cumulative total",
+                               extra=log)
+        compacted = bool(delta and delta.compacted)
+        if delta is not None:
+            log.update(rate_limits=delta.rate_limits, context_window=delta.context_window,
+                       last_input_tokens=delta.last_input_tokens, compacted=compacted)
+        logger.info("codex usage", extra=log)
+        return events, compacted
 
     async def interrupt(self, run_id: str) -> None:
         if process := self._processes.get(run_id):

@@ -309,6 +309,17 @@ def _trusted_device_users(raw: str) -> dict[str, str]:
     return result
 
 
+def _optional_int(raw: str | None) -> int | None:
+    """An integer env value; None when unset, empty or not a number."""
+    if raw is None or not raw.strip():
+        return None
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        logger.warning("ignoring a non-integer value: %r", raw)
+        return None
+
+
 def _parse_args(argv: list[str] | None, env: Mapping[str, str] | None = None) -> argparse.Namespace:
     env = os.environ if env is None else env
     p = argparse.ArgumentParser(prog="handler-rt", description="Handler runtime (rebuild)")
@@ -1076,6 +1087,8 @@ async def _build_tenant_context(args, env, *, host, base_path, instance_name, re
                     sandbox=args.codex_sandbox,
                     auth_json_link=args.codex_auth_link,
                     environment=env,
+                    auto_compact_tokens=_optional_int(
+                        env.get("HANDLER_CODEX_AUTO_COMPACT_TOKENS")),
                 )
             except FileNotFoundError as exc:
                 logger.warning("codex harness off: %s", exc)

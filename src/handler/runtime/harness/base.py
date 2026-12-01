@@ -28,6 +28,8 @@ class RunEventKind(StrEnum):
     USAGE = "usage"
     ERROR = "error"  # data: {"message", "retryable": bool}
     # data: {"text", "session_id", "compacted"?}; always the last event on success.
+    # USAGE data may also carry "request_id", "metering_quality" and (Codex)
+    # "rate_limits": the subscription's plan and used percent per window.
     # compacted=True: the session's older items were compacted this turn.
     FINAL = "final"
 
@@ -88,9 +90,12 @@ class RunRequest:
     prompt_cache_key: str | None = None
     # Per-run Handler context (<handler_context> block: memory index, linked
     # memory, speaker) to send this turn as a user-role input item before the
-    # prompt (openai_agents only). None when the session already holds the same
-    # block, or the harness gets it inside `instructions` (Codex).
+    # prompt (openai_agents: its own input item; Codex: prepended to the turn's
+    # text). None when the session already holds the same block.
     context: str | None = None
+    # Codex: model_auto_compact_token_limit (efficiency setting
+    # codex_auto_compact_tokens). None/0: not passed. Other harnesses ignore it.
+    auto_compact_tokens: int | None = None
 
 
 class HarnessError(Exception):

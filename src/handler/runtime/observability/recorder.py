@@ -235,7 +235,8 @@ class StepRecorder:
                 status=d.get("status") or "unknown", started_at=_timestamp(d.get("started_at")),
                 ended_at=_timestamp(d.get("ended_at")) or ev.at, occurred_at=ev.at,
                 usage=usage, cost_usd=cost, pricing=pricing,
-                metadata={k: d[k] for k in ("source_request_id", "timestamp_quality") if k in d})
+                metadata={k: d[k] for k in ("source_request_id", "timestamp_quality",
+                                             "rate_limits") if k in d})
             if not await self.store.add_usage_record(row):
                 return
         if request_id:
@@ -249,7 +250,8 @@ class StepRecorder:
         step = self._next(
             ev, StepKind.LLM_CALL, model or "llm_call", ended_at=ev.at,
             model=model, usage=usage, cost_usd=cost,
-            data={k: d[k] for k in ("request_id", "tool_call_id", "tool_name", "metering_quality") if k in d},
+            data={k: d[k] for k in ("request_id", "tool_call_id", "tool_name", "metering_quality",
+                                    "rate_limits") if k in d},
         )
         await self.store.add_step(step)
 

@@ -238,6 +238,15 @@ class MemorySettings(Section):
         6000, ge=0, le=50_000, title="Relevant memory size",
         description="Character cap of the topics linked to the current thread that a run "
                     "starts with.")
+    save_nudge: bool = Field(
+        True, title="Memory save reminder",
+        description="After a run that did work (ran a command, changed a file or used a "
+                    "tool) without saving to memory, run one hidden follow-up turn asking "
+                    "the agent to save anything durable. Its reply is never shown; its "
+                    "usage counts toward the run.")
+    save_nudge_thread_types: list[str] = Field(
+        default_factory=lambda: ["chat"], title="Reminder thread types",
+        description="Thread types that get the memory save reminder (e.g. chat, crontal).")
 
     @model_validator(mode="after")
     def _unique_kinds(self) -> "MemorySettings":
@@ -262,6 +271,11 @@ class EfficiencySettings(Section):
         "part (instructions, tool names, model), so new threads, chats and scheduled "
         "firings of a type reuse its cache. Off: the SDK derives a key per conversation, "
         "so a new conversation never reuses another's cache.")
+    codex_auto_compact_tokens: int | None = Field(
+        150_000, ge=0, title="Codex auto-compact tokens",
+        description="Codex compacts a session's history once a request's context passes "
+        "this many tokens (model_auto_compact_token_limit). Empty or 0: Codex's own "
+        "default (near the context window). HANDLER_CODEX_AUTO_COMPACT_TOKENS overrides it.")
     classification_model: ModelName = ModelName.GPT_6_LUNA
     drafting_model: ModelName = ModelName.GPT_6_1_TERRA
     route_catalog: bool = Field(

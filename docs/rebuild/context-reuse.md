@@ -150,10 +150,15 @@ the hash alone; approval resumptions are ordinary turns of the same session.
   `instructions`), `instructions`, `context` and `parts_token_breakdown`
   (`instructions` and `context` token tables; `instructions.stable_prefix.sha256`
   is the fingerprint of the cached text). The settings page shows both parts.
-- Codex is unchanged: it still gets one combined instruction text
-  (`render_components()`, per-run sections last) and no context item or
-  `context_rules` line. The only difference is that thread-type guidance now sits
-  with the other static sections instead of after them.
+- ~~Codex is unchanged~~ (2026-11-30, `feat/codex-memory`): Codex now gets the
+  same split. AGENTS.md holds only the instructions (with `context_rules`); the
+  `<handler_context>` block is prepended to the turn's text on a session's first
+  turn and whenever its hash changes, with the same `threads.context_hash`
+  bookkeeping. Codex reads AGENTS.md only when a session starts, so before this a
+  resumed session kept the memory index and linked memory of its first turn
+  (one production thread: 31 resumes, AGENTS.md read once). A compaction (the
+  rollout's `compacted` line, or any `--json` event or item whose type contains
+  "compact") sets FINAL `compacted`, which clears the hash.
 
 Risk: memory, linked topics and the speaker now reach the model as user-role
 input instead of system instructions. The markers, `context_rules` and the
