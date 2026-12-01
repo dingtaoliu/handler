@@ -264,16 +264,18 @@ class IntegrationRegistry:
         return loaded
 
 
-# The in-tree registry (crontal, mailbox; phase 2 adds email_intake and google).
+# The in-tree registry (crontal, mailbox, telegram).
 default_registry = IntegrationRegistry()
 
 
 def _register_in_tree() -> None:
     from .crontal import CrontalIntegration
     from .mailbox import MailboxIntegration
+    from .telegram import TelegramIntegration
 
     default_registry.register(CrontalIntegration)
     default_registry.register(MailboxIntegration)
+    default_registry.register(TelegramIntegration)
 
 
 _register_in_tree()

@@ -26,6 +26,10 @@ from .types import utcnow
 logger = logging.getLogger("handler.runtime.sinks")
 
 NOTIFICATION_CREATED = "notification.created"
+# A run ended for good (completed, or failed with no retry left): its thread, final
+# text, trigger events and what it left waiting (approvals, questions). Emitted only
+# when the tenant has sinks; e.g. Telegram sends chat replies back with it.
+RUN_FINISHED = "run.finished"
 
 
 @dataclass(frozen=True)

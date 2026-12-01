@@ -45,6 +45,7 @@ from .observability.prompt_tokens import (
 from .observability.attribution import capture_attribution
 from .observability.recorder import RawSink, StepRecorder
 from .settings import EfficiencySettings, HarnessNotAllowed, SettingsService, check_harness
+from .sinks import RUN_FINISHED, DomainEvent
 from .tasks import publish_task
 from .task_outcomes import bind_run_task, finish_task_run
 from .store.base import Store
@@ -463,6 +464,9 @@ class RunExecutor:
         # grants change saved by another process applies from the next run.
         self.before_run: Callable[[], Awaitable[None]] | None = None
         self._cancel_wakes: dict[str, asyncio.Event] = {}  # running runs in this process
+        # The tenant's Outbox: a finished run is emitted as `run.finished` to the
+        # sinks that accept it (e.g. Telegram chat replies). None: not emitted.
+        self.outbox: Any = None
 
     def wake_cancel(self, run_id: str) -> None:
         """A cancel was stored for this run: check the flag now, not at the next beat."""
@@ -706,6 +710,7 @@ class RunExecutor:
                           {"status": "completed", "text": receipt, "cost_usd": 0.0,
                            "usage": run.usage.__dict__, "deterministic_receipt": True})
             await self._publish_task(thread, run.id)
+            await self._emit_finished(thread, run, events, "completed", receipt, transcript)
             return
         slug = thread_slug(thread.key)
         mcp_token: str | None = None
@@ -811,6 +816,7 @@ class RunExecutor:
                           {"status": "completed", "text": final_text, "cost_usd": cost,
                            "usage": usage.__dict__})
             await self._publish_task(thread, run.id)
+            await self._emit_finished(thread, run, events, "completed", final_text, transcript)
         except asyncio.CancelledError:
             raise
         except LeaseLost:
@@ -818,7 +824,7 @@ class RunExecutor:
             await self._abandon(thread, run, "abandoned: lease lost mid-run")
         except Exception as exc:  # harness errors and unexpected failures
             await self._fail(lease, thread, run, recorder, exc, plan.max_attempts,
-                             inputs=inputs)
+                             inputs=inputs, events=events)
         finally:
             if mcp_token is not None and self.tokens is not None:
                 self.tokens.revoke(mcp_token)
@@ -1193,7 +1199,8 @@ class RunExecutor:
 
     async def _fail(self, lease: Lease, thread: Thread, run: Run, recorder: StepRecorder,
                     exc: Exception, max_attempts: int, *,
-                    inputs: list[Message] | None = None) -> None:
+                    inputs: list[Message] | None = None,
+                    events: list[Event] | None = None) -> None:
         retryable = isinstance(exc, HarnessError) and exc.retryable
         if not isinstance(exc, HarnessError):
             logger.exception("run crashed")
@@ -1244,6 +1251,40 @@ class RunExecutor:
                       {"status": "failed", "error": run.error, "retry_in": retry_in,
                        "retryable": retryable, "event_ids": list(run.trigger_event_ids)})
         await self._publish_task(thread, run.id)
+        if failed and retry_in is None:
+            await self._emit_finished(thread, run, events or [], "failed")
+
+    async def _emit_finished(self, thread: Thread, run: Run, events: list[Event], status: str,
+                             text: str = "", transcript: list[Message] | None = None) -> None:
+        """`run.finished` for the tenant's sinks, after the run is recorded. Never
+        raises: the run's outcome stands whatever a sink makes of it."""
+        outbox = self.outbox
+        if outbox is None or not outbox.sinks:
+            return
+        try:
+            messages = transcript or []
+            if not text:
+                for message in reversed(messages):
+                    if message.role == Role.ASSISTANT:
+                        text = "\n".join(str(b.get("text", "")) for b in message.blocks
+                                         if b.get("type") == "text")
+                        break
+            blocks = [b for m in messages if m.role == Role.EVENT for b in m.blocks]
+            await outbox.emit(DomainEvent(RUN_FINISHED, run.id, {
+                "thread_key": thread.key, "thread_type": str(thread.type),
+                "owner_user_id": thread.owner_user_id, "run_id": run.id, "status": status,
+                "text": text or "", "error": (run.error or "")[:500] if status != "completed"
+                else None,
+                "trigger": [{"id": e.id, "type": e.type, "source": e.source} for e in events],
+                "approvals": [{"id": b.get("approval_id"), "tool": b.get("tool"),
+                               "summary": b.get("summary")}
+                              for b in blocks if b.get("type") == "approval_request"],
+                "questions": [{"id": b.get("question_id"), "question": b.get("question"),
+                               "options": [o.get("label") for o in b.get("options") or []]}
+                              for b in blocks if b.get("type") == "question_request"],
+            }))
+        except Exception:  # noqa: BLE001
+            logger.exception("could not emit run.finished", extra={"run_id": run.id})
 
     async def _publish_task(self, thread: Thread, run_id: str) -> None:
         """Live task status for background (non-chat) threads."""

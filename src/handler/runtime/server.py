@@ -400,6 +400,7 @@ _PRIVATE_ENV = {
     "HANDLER_HARNESS_ENV_FILE", "HANDLER_RT_CODEX_AUTH", "HANDLER_RT_USERS",
     "HANDLER_RT_LOG_FILE", "CRONTAL_URL", "CRONTAL_AGENT_TOKEN",
     "HANDLER_INTEGRATIONS",  # each instance chooses its own integrations
+    "HANDLER_TELEGRAM_BOT_TOKEN",  # one bot per instance, never inherited
 }
 
 # Registry-mode settings of the host itself: no tenant, main included, ever sees them.
@@ -1118,6 +1119,7 @@ async def _build_tenant_context(args, env, *, host, base_path, instance_name, re
             crontal_identity=crontal_id, crontal_catalog=crontal_catalog,
         )
         executor.gateway = gateway
+        executor.outbox = outbox  # run.finished for sinks that want it (Telegram replies)
         lane_capacity = {Lane.INTERACTIVE: int(limits_cfg["interactive_capacity"]),
                          Lane.BACKGROUND: int(limits_cfg["background_capacity"])}
 
@@ -1203,7 +1205,7 @@ async def _build_tenant_context(args, env, *, host, base_path, instance_name, re
             bus=bus, settings=settings, gateway=gateway, outbox=outbox,
             notifier=notifier, auth=auth, workspaces_dir=config.workspaces_dir,
             workspace_sync=workspace_sync, file_store=file_store, services=host,
-            extra={"on_tools_changed": tools_changed})
+            extra={"on_tools_changed": tools_changed, "uploads": uploads})
         contributions = integrations.collect_runtime(
             integration_ctx, reserved_tools={spec.name for spec in gateway.specs()})
         for _, tool_set in contributions.tool_sets:

@@ -78,6 +78,7 @@ Integrations live in-tree under `src/handler/runtime/integrations/<name>/`. A `h
 | `google` | Google OAuth, the encrypted connection secrets, the `gmail_*` tools, the Connections card | — |
 
 | `mailbox` | (new, no legacy wiring) IMAP/SMTP mailboxes: the poller, the `mail` thread type, the `mail_*` tools, `/api/mailboxes`, and a Connections card. See `mailbox-integration.md` | — |
+| `telegram` | (new, no legacy wiring) one Telegram bot per instance: the `telegram.poll` timer kind (long polling), chat events on `chat:<user>:tg-<chat id>`, the `telegram` sink (replies through `run.finished`, notifications), `/api/telegram`. See `telegram.md` | — |
 
 ## Mailbox integration (IMAP/SMTP)
 

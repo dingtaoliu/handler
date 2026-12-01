@@ -1,5 +1,38 @@
 # Handoff: handler rebuild
 
+## 2026-11-30 Telegram integration (branch `feat/telegram`, not deployed)
+
+- **Branch `feat/telegram`** (rebased onto `main` `0d82d3b`). Setup and behaviour:
+  [telegram.md](telegram.md). Off unless an instance lists `telegram` in its
+  integrations, sets `HANDLER_TELEGRAM_BOT_TOKEN`, and saves `enabled: true` with a
+  user mapping (`PUT /api/telegram`). No schema change to core tables. The
+  integration's own tables (`telegram_state`, `telegram_chats`, `telegram_sent`) are
+  created on first use.
+- **Inbound:** the host timer long-polls `getUpdates` (timer kind `telegram.poll`,
+  one due row while on), so no public URL is needed. The offset is saved after each
+  update. A mapped user's private message is a `chat.message` (source `telegram`)
+  on `chat:<user>:tg-<chat id>`; `/new` starts another thread. Photos and documents
+  go into the user's uploads (20 MB cap). Unmapped senders are ignored (logged once,
+  listed in the status). Groups are ignored. Voice gets a short reply.
+- **Outbound:** the core change. `RunExecutor` emits a new domain event,
+  `run.finished`, to the tenant's outbox (`executor.outbox`). It is emitted only when
+  the tenant has sinks, and only for completed runs and final failures. The
+  `telegram` sink sends replies to Telegram-originated runs (Markdown → Telegram
+  HTML, plain on a parse error, split at 4096). Waiting approvals and questions get
+  a pointer to the web app. `notification.created` goes to each mapped recipient's
+  known chat. Parts already sent are skipped on a retry.
+- **Isolation:** `HANDLER_TELEGRAM_BOT_TOKEN` is in `_PRIVATE_ENV`, so it is never
+  inherited. One poller per token in the process; a second tenant with the same token
+  gets `token_in_use`. Per-instance tables, due row and sink.
+- **Other core edits:** `IntegrationContext.extra["uploads"]` (the tenant's
+  UploadStore). `run.py`, `sinks.py` and `server.py` are touched; the Codex harness,
+  memory and instructions are not.
+- **Verified:** full suite and pyright (no new errors against `9793e21`; rebased onto `0d82d3b`). Tests use
+  a fake Bot API (httpx MockTransport). No live bot was tried.
+- **Deferred:** inline buttons for approvals and questions, voice transcription,
+  and a Settings UI card.
+- **To deploy on the personal instance:** see telegram.md, "Personal instance".
+
 ## 2026-11-30 Codex usage, compaction, context block, memory reminder (not deployed)
 
 - **Branch `feat/codex-memory`** (on `fix/chat-ui-regressions`). Not deployed. No schema
