@@ -125,18 +125,38 @@ class BotApi:
         return await self.call("getMe")
 
     async def get_updates(self, offset: int | None, timeout: int) -> list[dict[str, Any]]:
-        params: dict[str, Any] = {"timeout": timeout, "allowed_updates": ["message"]}
+        params: dict[str, Any] = {"timeout": timeout,
+                                  "allowed_updates": ["message", "callback_query"]}
         if offset is not None:
             params["offset"] = offset
         return await self.call("getUpdates", params, read_timeout=timeout + 15.0) or []
 
     async def send_message(self, chat_id: int | str, text: str,
-                           parse_mode: str | None = None) -> dict[str, Any]:
+                           parse_mode: str | None = None,
+                           buttons: list[list[dict[str, str]]] | None = None
+                           ) -> dict[str, Any]:
         params: dict[str, Any] = {"chat_id": chat_id, "text": text,
                                   "link_preview_options": {"is_disabled": True}}
         if parse_mode:
             params["parse_mode"] = parse_mode
+        if buttons:
+            params["reply_markup"] = {"inline_keyboard": buttons}
         return await self.call("sendMessage", params)
+
+    async def edit_message_text(self, chat_id: int | str, message_id: int, text: str,
+                                parse_mode: str | None = None) -> None:
+        """Replace a message's text; no reply_markup, so its buttons go away."""
+        params: dict[str, Any] = {"chat_id": chat_id, "message_id": message_id,
+                                  "text": text, "link_preview_options": {"is_disabled": True}}
+        if parse_mode:
+            params["parse_mode"] = parse_mode
+        await self.call("editMessageText", params)
+
+    async def answer_callback_query(self, callback_query_id: str, text: str = "") -> None:
+        params: dict[str, Any] = {"callback_query_id": callback_query_id}
+        if text:
+            params["text"] = text[:200]
+        await self.call("answerCallbackQuery", params)
 
     async def send_chat_action(self, chat_id: int | str, action: str = "typing") -> None:
         await self.call("sendChatAction", {"chat_id": chat_id, "action": action})

@@ -67,6 +67,8 @@ async def test_offset_is_persisted_so_a_restart_neither_replays_nor_loses(env):
     restarted = env.make_service()
     await restarted.poll_due("bot")
     assert env.fake.methods("getUpdates")[-1]["offset"] == first["update_id"] + 1
+    assert env.fake.methods("getUpdates")[-1]["allowed_updates"] == [
+        "message", "callback_query"]
     assert [json.loads(e["payload"])["text"] for e in await env.events()] == ["one", "two"]
     # Telegram serving an update again (e.g. the offset write was lost) adds nothing.
     env.fake.ignore_offset = True

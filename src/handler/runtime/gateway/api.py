@@ -45,6 +45,58 @@ def _json(record: Any) -> dict[str, Any]:
     return convert(asdict(record))
 
 
+class DecisionRefused(Exception):
+    """A decision the web API answers with `status` (404, 409 or 422)."""
+
+    def __init__(self, status: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status = status
+        self.detail = detail
+
+
+async def _http(decision):
+    try:
+        return await decision
+    except DecisionRefused as exc:
+        raise HTTPException(exc.status, exc.detail) from None
+
+
+async def decide_approval(gateway: Gateway, store: Any, approval_id: str, principal: Principal,
+                          *, approve: bool, reason: str = "") -> Any:
+    """Approve or deny as `principal`: the web API's path, and any other client's
+    (e.g. Telegram buttons). Who may decide: whoever can see the approval's thread."""
+    approval = await store.get_approval(approval_id)
+    if approval is not None and not can_see_thread(principal, approval.thread_key):
+        raise DecisionRefused(404, "approval not found")
+    decided = (await gateway.approve(approval_id, principal.identity) if approve
+               else await gateway.deny(approval_id, principal.identity, reason))
+    if decided is not None:
+        return decided
+    if await store.get_approval(approval_id) is None:
+        raise DecisionRefused(404, "approval not found")
+    raise DecisionRefused(409, "approval is not pending")
+
+
+async def answer_question(service: QuestionService, store: Any, question_id: str,
+                          principal: Principal, *, option_id: str | None = None,
+                          text: str | None = None) -> Any:
+    """Answer as `principal` (the web API's path and other clients'): anyone who
+    can see the question's thread; the first answer wins."""
+    question = await store.get_question(question_id)
+    if question is None or not can_see_thread(principal, question.thread_key):
+        raise DecisionRefused(404, "question not found")
+    try:
+        answered = await service.answer(question_id, principal.identity,
+                                        option_id=option_id, text=text)
+    except QuestionNotPending as exc:
+        raise DecisionRefused(409, f"question is not pending ({exc})") from None
+    except InvalidAnswer as exc:
+        raise DecisionRefused(422, str(exc)) from None
+    if answered is None:
+        raise DecisionRefused(404, "question not found")
+    return answered
+
+
 def approvals_router(gateway: Gateway, store: Any, auth: Authenticator) -> APIRouter:
     router = APIRouter()
     user = Depends(auth.require_principal)
@@ -72,29 +124,13 @@ def approvals_router(gateway: Gateway, store: Any, auth: Authenticator) -> APIRo
 
     @router.post("/api/approvals/{approval_id}/approve")
     async def approve(approval_id: str, body: DecideBody, principal: Principal = user):
-        await _check_visible(approval_id, principal)
-        return await _decided(
-            approval_id, await gateway.approve(approval_id, principal.identity)
-        )
+        return _json(await _http(decide_approval(gateway, store, approval_id, principal,
+                                                 approve=True)))
 
     @router.post("/api/approvals/{approval_id}/deny")
     async def deny(approval_id: str, body: DenyBody, principal: Principal = user):
-        await _check_visible(approval_id, principal)
-        return await _decided(
-            approval_id, await gateway.deny(approval_id, principal.identity, body.reason)
-        )
-
-    async def _check_visible(approval_id: str, principal: Principal) -> None:
-        approval = await store.get_approval(approval_id)
-        if approval is not None and not can_see_thread(principal, approval.thread_key):
-            raise HTTPException(404, "approval not found")
-
-    async def _decided(approval_id: str, approval: Any):
-        if approval is not None:
-            return _json(approval)
-        if await store.get_approval(approval_id) is None:
-            raise HTTPException(404, "approval not found")
-        raise HTTPException(409, "approval is not pending")
+        return _json(await _http(decide_approval(gateway, store, approval_id, principal,
+                                                 approve=False, reason=body.reason)))
 
     @router.get("/api/audit")
     async def audit(
@@ -138,17 +174,8 @@ def questions_router(service: QuestionService, store: Any, auth: Authenticator) 
 
     @router.post("/api/questions/{question_id}/answer")
     async def answer(question_id: str, body: AnswerBody, principal: Principal = user):
-        await _visible(question_id, principal)
-        try:
-            answered = await service.answer(question_id, principal.identity,
-                                            option_id=body.option_id, text=body.text)
-        except QuestionNotPending as exc:
-            raise HTTPException(409, f"question is not pending ({exc})")
-        except InvalidAnswer as exc:
-            raise HTTPException(422, str(exc))
-        if answered is None:
-            raise HTTPException(404, "question not found")
-        return _json(answered)
+        return _json(await _http(answer_question(service, store, question_id, principal,
+                                                 option_id=body.option_id, text=body.text)))
 
     @router.post("/api/questions/{question_id}/cancel")
     async def cancel(question_id: str, principal: Principal = Depends(auth.require_admin)):

@@ -77,6 +77,7 @@ class TelegramService:
     def __init__(self, *, store: Any, bus: Any, token: str | None, tenant: str,
                  harness: Callable[[], Awaitable[str]] | None = None,
                  uploads: Any = None, users: Any = None, public_url: str = "",
+                 gateway: Any = None, questions: Any = None,
                  transport: Any = None, wall: Callable[[], datetime] = utcnow,
                  long_poll_seconds: int = LONG_POLL_SECONDS) -> None:
         from ...uploads import MAX_FILE_BYTES
@@ -88,7 +89,9 @@ class TelegramService:
         self.tenant = tenant or "main"
         self.harness = harness
         self.uploads = uploads
-        self.users = users  # the tenant's UsersStore (validates the mapping)
+        self.users = users  # the tenant's UsersStore (mapping, button presses)
+        self.gateway = gateway  # approvals decided from Telegram buttons
+        self.questions = questions  # QuestionService: questions answered from Telegram
         self.public_url = public_url
         self.transport = transport
         self.wall = wall
@@ -103,6 +106,9 @@ class TelegramService:
         self._pruned_at = 0.0
         self._bot_checked = False
         self._update_failures: dict[int, int] = {}
+        from .prompts import Prompts
+
+        self.prompts = Prompts(self)
 
     # ── config ─────────────────────────────────────────────────────────────
 
@@ -237,6 +243,10 @@ class TelegramService:
     async def handle_update(self, update: dict[str, Any],
                             config: TelegramConfig | None = None) -> None:
         config = config or await self.load_config()
+        query = update.get("callback_query")
+        if isinstance(query, dict):
+            await self.prompts.handle_callback(query, config)  # a button was pressed
+            return
         message = update.get("message")
         if not isinstance(message, dict):
             return  # edits, channel posts, ...: not asked for, ignored
@@ -260,6 +270,14 @@ class TelegramService:
         if record.user_id != user_id:  # pragma: no cover - remember_chat keeps it current
             return
         text = message.get("text")
+        replied = message.get("reply_to_message")
+        if isinstance(replied, dict) and replied.get("message_id") is not None:
+            prompt = await self.store.prompt_by_message(chat_id, replied["message_id"])
+            if prompt is not None and prompt.kind == "question":
+                # A reply to a question's message is its typed answer, never a new
+                # chat message (prompts.py).
+                await self.prompts.handle_reply(prompt, user_id, chat_id, text)
+                return
         if isinstance(text, str) and text.startswith("/"):
             command, _, rest = text.partition(" ")
             command = command.split("@", 1)[0].lower()

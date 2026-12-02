@@ -1205,7 +1205,8 @@ async def _build_tenant_context(args, env, *, host, base_path, instance_name, re
             bus=bus, settings=settings, gateway=gateway, outbox=outbox,
             notifier=notifier, auth=auth, workspaces_dir=config.workspaces_dir,
             workspace_sync=workspace_sync, file_store=file_store, services=host,
-            extra={"on_tools_changed": tools_changed, "uploads": uploads})
+            extra={"on_tools_changed": tools_changed, "uploads": uploads,
+                   "questions": questions})
         contributions = integrations.collect_runtime(
             integration_ctx, reserved_tools={spec.name for spec in gateway.specs()})
         for _, tool_set in contributions.tool_sets:

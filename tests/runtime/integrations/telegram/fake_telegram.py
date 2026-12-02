@@ -43,6 +43,23 @@ class FakeTelegram:
         self.updates.append(update)
         return update
 
+    def callback(self, data: str, *, message_id: int | None, user: int = 111,
+                 chat: int | None = None) -> dict[str, Any]:
+        """A button press on one of the bot's messages."""
+        self._update_id += 1
+        update = {"update_id": self._update_id, "callback_query": {
+            "id": f"cq{self._update_id}", "data": data,
+            "from": {"id": user, "is_bot": False, "first_name": "D"},
+            "message": {"message_id": message_id,
+                        "chat": {"id": chat if chat is not None else user,
+                                 "type": "private"}}}}
+        self.updates.append(update)
+        return update
+
+    def prompts(self) -> list[dict[str, Any]]:
+        """Messages sent with buttons, with the message id they got."""
+        return [params for params in self.sent if params.get("reply_markup")]
+
     def add_file(self, file_id: str, data: bytes, path: str = "photos/file_1.jpg") -> None:
         self.files[file_id] = (path, data)
 
@@ -100,7 +117,10 @@ class FakeTelegram:
             if self.reject_html and params.get("parse_mode"):
                 return self._error(400, "Bad Request: can't parse entities: unexpected end tag")
             self._message_id += 1
+            params["message_id"] = self._message_id  # recorded for the tests
             return self._ok({"message_id": self._message_id})
+        if method in ("editMessageText", "answerCallbackQuery"):
+            return self._ok(True)
         if method == "sendChatAction":
             return self._ok(True)
         if method == "getFile":

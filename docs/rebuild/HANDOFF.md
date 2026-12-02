@@ -1,5 +1,39 @@
 # Handoff: handler rebuild
 
+## 2026-12-02 Telegram approvals and questions (branch `feat/telegram-approvals`, not deployed)
+
+- **Branch `feat/telegram-approvals`** (from `main` `580add2`). See telegram.md,
+  "Approvals and questions". This branch adds the integration's own table
+  `telegram_prompts`, created on first use. Core tables are unchanged.
+- **What it does:** when a run on a Telegram thread is left waiting on an approval
+  or question, each one is sent as its own message with buttons. Approvals get
+  Approve / Deny, the web app's only decisions. Questions get one button per
+  option, and a typed answer is given by replying to the question's message.
+  `callback_query` is now in `allowed_updates`. After a press, the message shows the
+  outcome and its buttons are removed. The decision resumes the thread through
+  `approval.resolved` / `question.answered`, and the continued run's reply comes
+  back to Telegram.
+- **Same rules as the web app:** the approve, deny and answer routes now call shared
+  functions in `gateway/api.py` (`decide_approval`, `answer_question`,
+  `DecisionRefused`). Telegram calls the same functions, as the mapped user
+  (`Principal(..., via="telegram")`; `Via` gained `"telegram"`). The web
+  responses are unchanged (404 / 409 / 422).
+- **Forgery:** button data is `p:<12-hex token>:<choice>`. The token maps to the
+  approval or question, chat and message in the tenant's own table. A press counts
+  only from a mapped user, in that chat, on that message. It then passes the
+  thread-visibility check.
+- **Decided elsewhere:** the sink now also accepts `run.finished` from any thread
+  whose trigger includes `approval.resolved` or `question.answered`. That event
+  closes the thread's open prompts, which is how web decisions and expiry show in
+  Telegram.
+- **Question notices** on shared threads (automations) are sent as the question
+  with buttons. Approvals on threads that aren't Telegram threads stay in the web
+  app, because the gateway raises no notification for them.
+- **Core edits:** `gateway/api.py` (the refactor above), `auth.py` (`Via`), and
+  `server.py` (`IntegrationContext.extra["questions"]`).
+- **Not done:** a deny reason from Telegram, and offering approvals from non-Telegram
+  threads in Telegram (that needs an approval notification first).
+
 ## 2026-11-30 Telegram integration (branch `feat/telegram`, not deployed)
 
 - **Branch `feat/telegram`** (rebased onto `main` `0d82d3b`). Setup and behaviour:

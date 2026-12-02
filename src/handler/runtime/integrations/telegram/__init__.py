@@ -45,6 +45,7 @@ class TelegramIntegration(Integration):
                 uploads=ctx.extra.get("uploads"),
                 users=getattr(ctx.auth, "users", None),
                 public_url=public_url + (ctx.base_path or "") if public_url else "",
+                gateway=ctx.gateway, questions=ctx.extra.get("questions"),
                 transport=self.transport)
         return built
 

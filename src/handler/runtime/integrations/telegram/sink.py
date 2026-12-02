@@ -5,10 +5,14 @@
   from Telegram, or the run continued the thread on its own (an approval resolved,
   a question answered). A message typed into the same thread in the web app is
   answered in the web app only. Approvals and questions the run left waiting are
-  announced with a pointer to the web app, where they are answered.
+  sent as their own messages with buttons (prompts.py). Any run resumed by a
+  decision (approval.resolved, question.answered) also closes the thread's open
+  prompts, so a decision made in the web app shows in Telegram.
 - `notification.created` (the `notify` tool, automations, question notices) goes to
   each recipient's private chat with the bot (the chat they last wrote from), except
   a notification from the recipient's own Telegram thread, which its reply covers.
+  A question notice comes with the question's buttons when the recipient may answer
+  it (approvals raise no notification, so those on other threads stay in the web app).
 
 Delivery retries follow the outbox (RetryPolicy); parts already sent are not sent
 again (TelegramStore.telegram_sent). Telegram's refusals that never pass (a blocked
@@ -27,6 +31,7 @@ from .service import THREAD_KEY, TelegramService
 logger = logging.getLogger("handler.runtime.telegram")
 
 MAX_ERROR_CHARS = 200
+DECISION_EVENTS = ("approval.resolved", "question.answered")
 
 
 def from_telegram(trigger: list[dict[str, Any]]) -> bool:
@@ -42,8 +47,10 @@ def web_pointer(url: str, what: str) -> str:
     return f"{what} in the Handler web app."
 
 
-def compose_reply(data: dict[str, Any], web_url: str) -> str:
-    """The Markdown sent for a finished run ("" when there is nothing to say)."""
+def compose_reply(data: dict[str, Any], web_url: str, *, buttons: bool = False) -> str:
+    """The Markdown sent for a finished run ("" when there is nothing to say). With
+    `buttons`, waiting approvals and questions are left out: each is sent as its
+    own message with buttons (prompts.py)."""
     parts: list[str] = []
     if data.get("status") == "completed":
         if text := str(data.get("text") or "").strip():
@@ -54,6 +61,8 @@ def compose_reply(data: dict[str, Any], web_url: str) -> str:
             error = error[:MAX_ERROR_CHARS - 1] + "…"
         parts.append(f"Sorry, that didn't work ({error}). "
                      + web_pointer(web_url, "You can retry it"))
+    if buttons:
+        return "\n\n".join(parts)
     approvals = data.get("approvals") or []
     for approval in approvals:
         what = approval.get("summary") or approval.get("tool") or "an action"
@@ -84,8 +93,12 @@ class TelegramSink:
         if not self.service.token or (config is not None and not config.enabled):
             return False
         if event.type == RUN_FINISHED:
-            return (bool(THREAD_KEY.match(str(event.data.get("thread_key") or "")))
-                    and from_telegram(event.data.get("trigger") or []))
+            trigger = event.data.get("trigger") or []
+            if (THREAD_KEY.match(str(event.data.get("thread_key") or ""))
+                    and from_telegram(trigger)):
+                return True
+            # A decision resumed a thread: its Telegram prompts may need closing.
+            return any(item.get("type") in DECISION_EVENTS for item in trigger)
         return event.type == NOTIFICATION_CREATED
 
     async def deliver(self, payload: dict[str, Any]) -> None:
@@ -94,16 +107,20 @@ class TelegramSink:
             return  # switched off since it was queued: nothing to send
         try:
             if payload.get("type") == RUN_FINISHED:
+                await self.service.prompts.refresh(str(payload["data"].get("thread_key")))
                 await self._reply(payload, config)
             elif payload.get("type") == NOTIFICATION_CREATED:
                 await self._notification(payload, config)
         except TelegramError as exc:
             raise DeliveryError(str(exc), retryable=exc.retryable) from None
 
+    def _buttons(self) -> bool:
+        return self.service.gateway is not None and self.service.questions is not None
+
     async def _reply(self, payload: dict[str, Any], config: Any) -> None:
         data = payload["data"]
         match = THREAD_KEY.match(str(data.get("thread_key") or ""))
-        if match is None:
+        if match is None or not from_telegram(data.get("trigger") or []):
             return
         user_id, chat_id = match["user"], match["chat"]
         chat = await self.service.store.get_chat(chat_id)
@@ -111,9 +128,31 @@ class TelegramSink:
                 or config.users.get(chat.telegram_user_id) != user_id):
             return  # the chat is no longer this user's (mapping changed)
         self.service.stop_typing(chat_id)
-        text = compose_reply(data, self.service.web_url(config))
+        buttons = self._buttons()
+        text = compose_reply(data, self.service.web_url(config), buttons=buttons)
         if text:
             await self.service.send_markdown(chat_id, text, delivery_key=payload["key"])
+        if buttons:
+            prompts = self.service.prompts
+            for approval in data.get("approvals") or []:
+                if approval.get("id"):
+                    await prompts.offer_approval(chat_id, user_id, approval["id"])
+            for question in data.get("questions") or []:
+                if question.get("id"):
+                    await prompts.offer_question(chat_id, user_id, question["id"])
+
+    async def _pending_questions(self, data: dict[str, Any]) -> list[Any]:
+        """The questions a notification announces: pending ones its run asked."""
+        thread_key, run_id = data.get("thread_key"), data.get("run_id")
+        if not (self._buttons() and thread_key and run_id):
+            return []
+        from ...types import QuestionStatus
+
+        lister = getattr(self.service.core, "list_questions", None)
+        if lister is None:
+            return []
+        return [q for q in await lister(QuestionStatus.PENDING, 20, thread_key)
+                if q.run_id == run_id]
 
     async def _notification(self, payload: dict[str, Any], config: Any) -> None:
         data = payload["data"]
@@ -123,12 +162,21 @@ class TelegramSink:
             u for u in dict.fromkeys(recipients or []) if u in mapped]
         own = THREAD_KEY.match(str(data.get("thread_key") or ""))
         title = data.get("thread_title")
-        text = "**Notification**" + (f" ({title})" if title else "") + "\n\n" + str(
-            data.get("message") or "")
+        message = str(data.get("message") or "")
+        text = "**Notification**" + (f" ({title})" if title else "") + "\n\n" + message
+        questions = await self._pending_questions(data)
         for user_id in users:
             if own is not None and own["user"] == user_id and data.get("run_id"):
                 continue  # from the user's own Telegram chat: the run's reply covers it
             chat = await self.service.store.chat_for_user(user_id)
             if chat is None or config.users.get(chat.telegram_user_id) != user_id:
                 continue  # they haven't written to the bot yet
+            offered = False
+            for question in questions:  # with buttons, where they may answer it
+                offered |= await self.service.prompts.offer_question(
+                    chat.chat_id, user_id, question.id)
+                offered |= (await self.service.store.prompt_for(
+                    chat.chat_id, question.id)) is not None
+            if offered and message.startswith("Question:"):
+                continue  # the question's own message says it all
             await self.service.send_markdown(chat.chat_id, text, delivery_key=payload["key"])

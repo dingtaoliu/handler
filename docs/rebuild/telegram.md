@@ -105,14 +105,50 @@ senders. Neither endpoint ever returns or accepts the token.
   own (an approval resolved, a question answered). A message typed into the same
   thread in the web app is answered in the web app only. A failed run (no retries
   left) sends a short apology with the error. A cancelled run sends nothing.
-- **Approvals and questions.** If a run is left waiting on an approval or on an
-  `ask_user` question, the reply says so and points to the web app, where it is
-  answered. Telegram can't answer them yet.
+- **Approvals and questions.** If a run on a Telegram thread is left waiting on an
+  approval or an `ask_user` question, each one is sent after the reply as its own
+  message with buttons (`prompts.py`):
+  - An approval shows its summary, the tool and up to 6 arguments (each cut to 120
+    characters), with **Approve** and **Deny**. These are the web app's only two
+    decisions; there is no "always allow". A Telegram denial has no reason, which is
+    the same as the web app's deny with an empty reason.
+  - A question has one button per option. If it takes free text, you answer by
+    replying (Telegram's Reply) to the question's message. A reply to a question's
+    message is always taken as an answer, never as a new chat message. If the
+    question takes only its options, the reply is refused with the web app's own
+    error and is not passed on either. Any message that is not a reply to a
+    question's message is an ordinary chat message, even while a question waits.
+
+  A press counts only if it comes from a mapped Telegram user, in the chat the
+  message was sent to, on that message. The decision then goes through the web
+  API's own functions (`gateway/api.py` `decide_approval` and `answer_question`) as
+  the mapped Handler user, so the web app's rules apply unchanged. Whoever can see
+  the thread may decide; in a chat thread that is only its owner, while shared
+  threads are open to every user. The first decision wins, and an expired approval
+  or question is refused.
+  Each button carries `p:<token>:<choice>` (17 bytes). The token is random and is
+  mapped in this tenant's `telegram_prompts` table to the approval or question and to
+  the chat and message it was sent to, so it can't be turned into a decision on
+  anything else.
+
+  After a press, Telegram shows the outcome briefly. The message is edited to show
+  it ("Approved by danny", "Denied by danny", "Answered by danny: Acme", "Expired",
+  "Already denied by danny"), and its buttons are removed. Approval resolves the
+  thread as in the web app: `approval.resolved` (or `question.answered`) resumes
+  the run, and its reply comes back to Telegram.
+  A decision made elsewhere (the web app, another chat, expiry) also resumes the
+  thread. That run's `run.finished` makes the sink close the thread's open prompts
+  in the same way. A press on a button that is already stale gets "Already … by …".
+  Without a gateway (not the case on a real host), the reply falls back to naming
+  the approvals and questions with a pointer to the web app.
 - **Notifications.** `notify` notifications, automation results that notify, mailbox
   alerts and question notices go to each recipient's private chat with the bot (the
   chat they last wrote from). `all` means every mapped user. A recipient who has
   never written to the bot is skipped. A notification raised by a run in the
   recipient's own Telegram thread is skipped too, because the reply covers it.
+  A question notice (`Question: …`) for someone who may answer it is sent as the
+  question with its buttons instead of as plain text. Approvals raise no
+  notification, so approvals on web chats and automations stay in the web app.
 - **Formatting.** The agent's Markdown is converted to Telegram HTML (bold, italics,
   code, code blocks, links, headings as bold, bullets, tables as preformatted text).
   If Telegram refuses the formatting, that part is sent as plain text. Long text is
@@ -135,14 +171,18 @@ senders. Neither endpoint ever returns or accepts the token.
   update that fails 3 times in a row is skipped, so it can't block the bot. Polling
   stops cleanly with the timer at shutdown.
 - **Isolation.** Each instance has its own bot token, tables (`telegram_state`,
-  `telegram_chats`, `telegram_sent` in its own SQLite file or Postgres schema), due
+  `telegram_chats`, `telegram_prompts`, `telegram_sent` in its own SQLite file or Postgres schema), due
   row and sink. Within one process, a bot token is polled by one tenant only. A second
   tenant configured with the same token is refused (`token_in_use`, logged as an
   ERROR). The token is redacted from httpx's request logs and from error messages.
 
 ## Limits and not done yet
 
-- No inline buttons. Approvals and questions are answered in the web app.
+- Approvals on threads that aren't Telegram threads (web chats, automations,
+  mail) aren't offered in Telegram, because the gateway raises no notification for
+  them. Questions on those threads are offered.
+- An approval decided in the web app updates the Telegram message only when its
+  thread resumes. It always does, but only once a run slot is free.
 - No voice transcription. Albums arrive as one message per photo.
 - Typing indicators and the `token_in_use` check work within one process. On a
   host with several processes, Telegram itself refuses a second concurrent poller

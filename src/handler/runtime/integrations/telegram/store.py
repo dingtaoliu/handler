@@ -7,6 +7,10 @@ and two instances never see each other's rows.
   (the next getUpdates offset), `bot` (getMe), `unknown_senders`;
 - `telegram_chats`: each private chat a mapped user wrote from, with the user and
   the chat's current conversation (`/new` starts another);
+- `telegram_prompts`: approval and question messages sent with buttons: a short
+  random token (the buttons' callback data) mapped to the approval/question, the
+  chat and message it was sent to, so a button press can only act on what was sent
+  to that chat, and the message can be edited once it is decided;
 - `telegram_sent`: message parts already sent per delivery, so a retried delivery
   sends only what is missing.
 """
@@ -37,6 +41,20 @@ CREATE TABLE IF NOT EXISTS telegram_chats (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS telegram_chats_user ON telegram_chats (user_id, updated_at);
+CREATE TABLE IF NOT EXISTS telegram_prompts (
+    token TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    ref_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    message_id BIGINT,
+    thread_key TEXT NOT NULL,
+    text TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (chat_id, ref_id)
+);
+CREATE INDEX IF NOT EXISTS telegram_prompts_thread ON telegram_prompts (thread_key, status);
 CREATE TABLE IF NOT EXISTS telegram_sent (
     delivery_key TEXT NOT NULL,
     part TEXT NOT NULL,
@@ -82,6 +100,20 @@ class TelegramChat:
     conversation_id: str
     created_at: str
     updated_at: str
+
+
+@dataclass
+class TelegramPrompt:
+    token: str
+    kind: str  # "approval" | "question"
+    ref_id: str  # the approval or question id
+    chat_id: str
+    message_id: int | None
+    thread_key: str
+    text: str  # the message's HTML, to append the outcome to
+    status: str = "open"
+    created_at: str = ""
+    updated_at: str = ""
 
 
 def _now() -> str:
@@ -200,6 +232,54 @@ class TelegramStore:
         await self._execute(
             "UPDATE telegram_chats SET conversation_id = ?, updated_at = ? WHERE chat_id = ?",
             (conversation_id, _now(), str(chat_id)))
+
+    # ── prompts ────────────────────────────────────────────────────────────
+
+    async def get_prompt(self, token: str) -> TelegramPrompt | None:
+        rows = await self._query("SELECT * FROM telegram_prompts WHERE token = ?", (token,))
+        return TelegramPrompt(**rows[0]) if rows else None
+
+    async def prompt_for(self, chat_id: str, ref_id: str) -> TelegramPrompt | None:
+        rows = await self._query(
+            "SELECT * FROM telegram_prompts WHERE chat_id = ? AND ref_id = ?",
+            (str(chat_id), ref_id))
+        return TelegramPrompt(**rows[0]) if rows else None
+
+    async def prompt_by_message(self, chat_id: str, message_id: int) -> TelegramPrompt | None:
+        rows = await self._query(
+            "SELECT * FROM telegram_prompts WHERE chat_id = ? AND message_id = ?",
+            (str(chat_id), int(message_id)))
+        return TelegramPrompt(**rows[0]) if rows else None
+
+    async def open_prompts(self, thread_key: str) -> list[TelegramPrompt]:
+        rows = await self._query(
+            "SELECT * FROM telegram_prompts WHERE thread_key = ? AND status = 'open' "
+            "AND message_id IS NOT NULL", (thread_key,))
+        return [TelegramPrompt(**row) for row in rows]
+
+    async def add_prompt(self, prompt: TelegramPrompt) -> TelegramPrompt:
+        """The (chat, ref) prompt: this one, or the one already there."""
+        await self._execute(
+            "INSERT INTO telegram_prompts (token, kind, ref_id, chat_id, message_id, "
+            "thread_key, text, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT (chat_id, ref_id) DO NOTHING",
+            (prompt.token, prompt.kind, prompt.ref_id, prompt.chat_id, prompt.message_id,
+             prompt.thread_key, prompt.text, prompt.status, prompt.created_at,
+             prompt.updated_at))
+        stored = await self.prompt_for(prompt.chat_id, prompt.ref_id)
+        assert stored is not None
+        return stored
+
+    async def set_prompt_message(self, token: str, message_id: int) -> None:
+        await self._execute(
+            "UPDATE telegram_prompts SET message_id = ?, updated_at = ? WHERE token = ?",
+            (int(message_id), _now(), token))
+
+    async def close_prompt(self, token: str) -> bool:
+        """Mark it decided; False when it already was (someone else closed it)."""
+        return bool(await self._execute(
+            "UPDATE telegram_prompts SET status = 'closed', updated_at = ? "
+            "WHERE token = ? AND status = 'open'", (_now(), token)))
 
     # ── sent parts ─────────────────────────────────────────────────────────
 

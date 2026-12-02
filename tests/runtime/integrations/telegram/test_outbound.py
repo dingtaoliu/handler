@@ -79,6 +79,7 @@ async def test_reply_goes_back_to_the_chat_as_html(ready):
     assert sink.accepts(event)
     await sink.deliver(event.payload())
     sent, = ready.fake.sent
+    sent.pop("message_id")
     assert sent == {"chat_id": str(DANNY_TG), "parse_mode": "HTML",
                     "text": "<b>Done.</b> See <code>notes.txt</code>.",
                     "link_preview_options": {"is_disabled": True}}

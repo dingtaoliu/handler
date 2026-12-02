@@ -23,14 +23,17 @@ class Env:
         self.uploads = UploadStore(tmp_path / "uploads")
         self.service = self.make_service()
 
-    def make_service(self, *, tenant="main", token=TOKEN, store=None) -> TelegramService:
+    harness_name = "openai_agents"
+
+    def make_service(self, *, tenant="main", token=TOKEN, store=None,
+                     **kwargs) -> TelegramService:
         async def harness():
-            return "openai_agents"
+            return self.harness_name
         return TelegramService(
             store=store or self.store, bus=self.bus.for_tenant(tenant), token=token,
             tenant=tenant, harness=harness, uploads=self.uploads,
             public_url="https://handler.example", transport=self.fake.transport(),
-            long_poll_seconds=0)
+            long_poll_seconds=0, **kwargs)
 
     async def enable(self, service=None, **overrides) -> None:
         values: dict[str, Any] = dict(

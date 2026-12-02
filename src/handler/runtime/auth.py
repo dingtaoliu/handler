@@ -28,7 +28,7 @@ from fastapi import HTTPException, Request
 from .store import sqlite as _sqlite  # noqa: F401  (sqlite must load first)
 from .store.sqlite_users import USER_ID, User, UsersStore
 
-Via = Literal["admin_key", "user_token", "trusted_network"]
+Via = Literal["admin_key", "user_token", "trusted_network", "telegram"]
 ACT_AS_HEADER = "X-Handler-User"
 _BEARER = {"WWW-Authenticate": "Bearer"}
 

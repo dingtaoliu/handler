@@ -120,6 +120,9 @@ async def test_settings_api_validates_and_turns_polling_on(tmp_path, monkeypatch
         assert "telegram.poll" in app.state.timer_target.handlers
         fake.message("hello from telegram", user=111)
         service = next(iter(telegram_of(app)._built.values()))
+        # Button presses decide through this tenant's own gateway and questions.
+        assert service.gateway is app.state.gateway
+        assert service.questions is app.state.lifecycle.questions
         await service.poll_due("bot")
         # An ordinary chat of danny's, so it shows in his web app.
         threads = (await client.get("/api/threads", headers=member)).json()
