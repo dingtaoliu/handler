@@ -8,9 +8,9 @@
   sent as their own messages with buttons (prompts.py). Any run resumed by a
   decision (approval.resolved, question.answered) also closes the thread's open
   prompts, so a decision made in the web app shows in Telegram.
-- `notification.created` (the `notify` tool, automations, question notices) goes to
-  each recipient's private chat with the bot (the chat they last wrote from), except
-  a notification from the recipient's own Telegram thread, which its reply covers.
+- Per-instance bots deliver `notification.created` (the `notify` tool, automations,
+  question notices) to each recipient's private chat. A reply covers notifications
+  from a recipient's own Telegram thread. The shared Crontal bot sends chat replies.
   A question notice comes with the question's buttons when the recipient may answer
   it (approvals raise no notification, so those on other threads stay in the web app).
 
@@ -102,9 +102,11 @@ class TelegramSink:
                 return True
             # A decision resumed a thread: its Telegram prompts may need closing.
             return any(item.get("type") in DECISION_EVENTS for item in trigger)
-        return event.type == NOTIFICATION_CREATED
+        return event.type == NOTIFICATION_CREATED and self.service.shared is None
 
     async def deliver(self, payload: dict[str, Any]) -> None:
+        if payload.get("type") == NOTIFICATION_CREATED and self.service.shared is not None:
+            return  # Quietly complete notification deliveries queued before this release.
         config = await self.service.load_config()
         if not self.service.active(config):
             return  # switched off since it was queued: nothing to send

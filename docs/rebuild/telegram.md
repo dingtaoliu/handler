@@ -350,11 +350,9 @@ on plans without the console (plan_guard.py).
 
 ### Notifications and replies
 
-The tenant's `telegram` sink, built with the shared token, sends run replies and
-notifications exactly as for a per-instance bot. The mapping it uses is the tenant's
-links: a disconnected user (or one linked elsewhere since) gets nothing. A tenant
-with nobody linked creates no Telegram deliveries. The mapping is cached on the
-tenant's context and refreshed on link, unlink and each delivery.
+The shared bot sends replies, approval prompts, and questions for Telegram
+conversations. Workspace notifications stay in Crontal. The sink uses the tenant's
+links to find the recipient, and refreshes the mapping on link, unlink, and delivery.
 
 ### Disconnecting
 

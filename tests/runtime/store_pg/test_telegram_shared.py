@@ -20,7 +20,7 @@ from handler.runtime.integrations.telegram.shared import (
     TOKEN_ENV,
     UNLINKED_TEXT,
 )
-from handler.runtime.sinks import NOTIFICATION_CREATED, DomainEvent
+from handler.runtime.sinks import NOTIFICATION_CREATED, RUN_FINISHED, DomainEvent
 
 from ..integrations.telegram.fake_telegram import TOKEN, FakeTelegram
 from .test_tenant_registry import (  # noqa: F401  (fixtures)
@@ -255,20 +255,20 @@ async def test_two_tenants_two_users_each_stay_apart(env, pg_dsn, fake):
                 "This button is no longer valid."
         assert rows(pg_dsn, "SELECT status FROM handler_m1.telegram_prompts")[0]["status"] == "open"
 
-        # Notifications: to "all" of one tenant reach only its linked users.
-        sent_before = len(fake.sent)
-        await context(app, "m1").outbox.emit(DomainEvent(NOTIFICATION_CREATED, "ntf_1", {
-            "recipients": "all", "message": "m1 news", "thread_key": "automation:a",
-            "run_id": None}))
-        await context(app, "m2").outbox.emit(DomainEvent(NOTIFICATION_CREATED, "ntf_2", {
-            "recipients": ["carol"], "message": "m2 news", "thread_key": "automation:b",
-            "run_id": None}))
-        await until(lambda: len(fake.sent) >= sent_before + 3)
-        news = [(p["chat_id"], p["text"]) for p in fake.sent[sent_before:]
-                if "news" in p["text"]]
-        assert sorted(chat for chat, _ in news) == ["1001", "1002", "2001"]
-        assert all("m1 news" in text for chat, text in news if chat in ("1001", "1002"))
-        assert all("m2 news" in text for chat, text in news if chat == "2001")
+
+async def test_shared_bot_skips_new_and_queued_notifications(env, fake):
+    async with serve(env) as (app, client):
+        await tenant(client, 1, ["alice"])
+        await connect(client, fake, 1, "alice", 1001)
+        outbox = context(app, "m1").outbox
+        event = DomainEvent(NOTIFICATION_CREATED, "ntf_1", {
+            "recipients": ["alice"], "message": "news", "thread_key": "automation:a",
+            "run_id": None})
+
+        sent_before = list(fake.sent)
+        assert "telegram" not in await outbox.emit(event)
+        await outbox.sinks["telegram"].deliver(event.payload())
+        assert fake.sent == sent_before
 
 
 async def test_unlinked_senders_groups_and_rate_limit(env, pg_dsn, fake):
@@ -357,12 +357,12 @@ async def test_disconnect_from_crontal_and_from_telegram(env, pg_dsn, fake):
         assert (await status(client, 1, "alice"))["link"] is None
         await hook(client, fake.message("hello", user=1001))
         assert texts_to(fake, 1001)[-1] == UNLINKED_TEXT and events(pg_dsn, 1) == []
-        # Nothing reaches a disconnected user.
+        # A reply queued before unlinking can't reach the old Telegram account.
         sent = len(fake.sent)
-        await context(app, "m1").outbox.emit(DomainEvent(NOTIFICATION_CREATED, "ntf_9", {
-            "recipients": ["alice"], "message": "hidden", "thread_key": "automation:a",
-            "run_id": None}))
-        await context(app, "m1").outbox.deliver_once()
+        reply = DomainEvent(RUN_FINISHED, "run-old", {
+            "thread_key": "chat:alice:tg-1001", "status": "completed", "text": "hidden",
+            "trigger": [{"type": "chat.message", "source": "telegram"}]})
+        await context(app, "m1").outbox.sinks["telegram"].deliver(reply.payload())
         assert len(fake.sent) == sent
 
         await connect(client, fake, 1, "alice", 1001)
