@@ -309,6 +309,17 @@ def _trusted_device_users(raw: str) -> dict[str, str]:
     return result
 
 
+def _optional_int(raw: str | None) -> int | None:
+    """An integer env value; None when unset, empty or not a number."""
+    if raw is None or not raw.strip():
+        return None
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        logger.warning("ignoring a non-integer value: %r", raw)
+        return None
+
+
 def _parse_args(argv: list[str] | None, env: Mapping[str, str] | None = None) -> argparse.Namespace:
     env = os.environ if env is None else env
     p = argparse.ArgumentParser(prog="handler-rt", description="Handler runtime (rebuild)")
@@ -389,6 +400,7 @@ _PRIVATE_ENV = {
     "HANDLER_HARNESS_ENV_FILE", "HANDLER_RT_CODEX_AUTH", "HANDLER_RT_USERS",
     "HANDLER_RT_LOG_FILE", "CRONTAL_URL", "CRONTAL_AGENT_TOKEN",
     "HANDLER_INTEGRATIONS",  # each instance chooses its own integrations
+    "HANDLER_TELEGRAM_BOT_TOKEN",  # one bot per instance, never inherited
 }
 
 # Registry-mode settings of the host itself: no tenant, main included, ever sees them.
@@ -1076,6 +1088,8 @@ async def _build_tenant_context(args, env, *, host, base_path, instance_name, re
                     sandbox=args.codex_sandbox,
                     auth_json_link=args.codex_auth_link,
                     environment=env,
+                    auto_compact_tokens=_optional_int(
+                        env.get("HANDLER_CODEX_AUTO_COMPACT_TOKENS")),
                 )
             except FileNotFoundError as exc:
                 logger.warning("codex harness off: %s", exc)
@@ -1105,6 +1119,7 @@ async def _build_tenant_context(args, env, *, host, base_path, instance_name, re
             crontal_identity=crontal_id, crontal_catalog=crontal_catalog,
         )
         executor.gateway = gateway
+        executor.outbox = outbox  # run.finished for sinks that want it (Telegram replies)
         lane_capacity = {Lane.INTERACTIVE: int(limits_cfg["interactive_capacity"]),
                          Lane.BACKGROUND: int(limits_cfg["background_capacity"])}
 
@@ -1193,7 +1208,8 @@ async def _build_tenant_context(args, env, *, host, base_path, instance_name, re
             notifier=notifier, auth=auth, workspaces_dir=config.workspaces_dir,
             workspace_sync=workspace_sync, file_store=file_store, services=host,
             extra={"on_tools_changed": tools_changed, "google_oauth": google_oauth,
-                   "gmail_tools": gmail_tools})
+                   "gmail_tools": gmail_tools, "uploads": uploads,
+                   "questions": questions})
         contributions = integrations.collect_runtime(
             integration_ctx, reserved_tools={spec.name for spec in gateway.specs()})
         for _, tool_set in contributions.tool_sets:

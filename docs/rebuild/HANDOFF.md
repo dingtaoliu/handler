@@ -1,5 +1,105 @@
 # Handoff: handler rebuild
 
+## 2026-12-02 Telegram approvals and questions (branch `feat/telegram-approvals`, not deployed)
+
+- **Branch `feat/telegram-approvals`** (from `main` `580add2`). See telegram.md,
+  "Approvals and questions". This branch adds the integration's own table
+  `telegram_prompts`, created on first use. Core tables are unchanged.
+- **What it does:** when a run on a Telegram thread is left waiting on an approval
+  or question, each one is sent as its own message with buttons. Approvals get
+  Approve / Deny, the web app's only decisions. Questions get one button per
+  option, and a typed answer is given by replying to the question's message.
+  `callback_query` is now in `allowed_updates`. After a press, the message shows the
+  outcome and its buttons are removed. The decision resumes the thread through
+  `approval.resolved` / `question.answered`, and the continued run's reply comes
+  back to Telegram.
+- **Same rules as the web app:** the approve, deny and answer routes now call shared
+  functions in `gateway/api.py` (`decide_approval`, `answer_question`,
+  `DecisionRefused`). Telegram calls the same functions, as the mapped user
+  (`Principal(..., via="telegram")`; `Via` gained `"telegram"`). The web
+  responses are unchanged (404 / 409 / 422).
+- **Forgery:** button data is `p:<12-hex token>:<choice>`. The token maps to the
+  approval or question, chat and message in the tenant's own table. A press counts
+  only from a mapped user, in that chat, on that message. It then passes the
+  thread-visibility check.
+- **Decided elsewhere:** the sink now also accepts `run.finished` from any thread
+  whose trigger includes `approval.resolved` or `question.answered`. That event
+  closes the thread's open prompts, which is how web decisions and expiry show in
+  Telegram.
+- **Question notices** on shared threads (automations) are sent as the question
+  with buttons. Approvals on threads that aren't Telegram threads stay in the web
+  app, because the gateway raises no notification for them.
+- **Core edits:** `gateway/api.py` (the refactor above), `auth.py` (`Via`), and
+  `server.py` (`IntegrationContext.extra["questions"]`).
+- **Not done:** a deny reason from Telegram, and offering approvals from non-Telegram
+  threads in Telegram (that needs an approval notification first).
+
+## 2026-11-30 Telegram integration (branch `feat/telegram`, not deployed)
+
+- **Branch `feat/telegram`** (rebased onto `main` `0d82d3b`). Setup and behaviour:
+  [telegram.md](telegram.md). Off unless an instance lists `telegram` in its
+  integrations, sets `HANDLER_TELEGRAM_BOT_TOKEN`, and saves `enabled: true` with a
+  user mapping (`PUT /api/telegram`). No schema change to core tables. The
+  integration's own tables (`telegram_state`, `telegram_chats`, `telegram_sent`) are
+  created on first use.
+- **Inbound:** the host timer long-polls `getUpdates` (timer kind `telegram.poll`,
+  one due row while on), so no public URL is needed. The offset is saved after each
+  update. A mapped user's private message is a `chat.message` (source `telegram`)
+  on `chat:<user>:tg-<chat id>`; `/new` starts another thread. Photos and documents
+  go into the user's uploads (20 MB cap). Unmapped senders are ignored (logged once,
+  listed in the status). Groups are ignored. Voice gets a short reply.
+- **Outbound:** the core change. `RunExecutor` emits a new domain event,
+  `run.finished`, to the tenant's outbox (`executor.outbox`). It is emitted only when
+  the tenant has sinks, and only for completed runs and final failures. The
+  `telegram` sink sends replies to Telegram-originated runs (Markdown → Telegram
+  HTML, plain on a parse error, split at 4096). Waiting approvals and questions get
+  a pointer to the web app. `notification.created` goes to each mapped recipient's
+  known chat. Parts already sent are skipped on a retry.
+- **Isolation:** `HANDLER_TELEGRAM_BOT_TOKEN` is in `_PRIVATE_ENV`, so it is never
+  inherited. One poller per token in the process; a second tenant with the same token
+  gets `token_in_use`. Per-instance tables, due row and sink.
+- **Other core edits:** `IntegrationContext.extra["uploads"]` (the tenant's
+  UploadStore). `run.py`, `sinks.py` and `server.py` are touched; the Codex harness,
+  memory and instructions are not.
+- **Verified:** full suite and pyright (no new errors against `9793e21`; rebased onto `0d82d3b`). Tests use
+  a fake Bot API (httpx MockTransport). No live bot was tried.
+- **Deferred:** inline buttons for approvals and questions, voice transcription,
+  and a Settings UI card.
+- **To deploy on the personal instance:** see telegram.md, "Personal instance".
+
+## 2026-11-30 Codex usage, compaction, context block, memory reminder (not deployed)
+
+- **Branch `feat/codex-memory`** (on `fix/chat-ui-regressions`). Not deployed. No schema
+  change; rollback is the previous release.
+- **A. Per-run Codex usage.** On a resumed session `turn.completed.usage` is the
+  session's cumulative total, so `runs.usage`/`cost_usd` overcounted (about 9x on one
+  thread). `harness/codex.py` now notes where the session's rollout files end before
+  the run and reads what the run appended: one USAGE event per model call from
+  `token_usage_record` (by `response_id`, compaction requests included), else from
+  `token_count.last_token_usage` (repeats with an unchanged total skipped); each is
+  `single_request`, so calls past 272k input get long-context prices. Failing that,
+  the reported total minus the session's total before the run; failing that (no
+  rollout), the reported usage with a WARNING. The last event carries `rate_limits`
+  (plan, used percent per window), stored in the LLM step's data and the usage
+  record's metadata. Log: `codex usage` (source, calls, tokens, rate limits, context
+  window, last input tokens, compacted).
+- **B. Earlier compaction.** `efficiency.codex_auto_compact_tokens` (default
+  **150000**; 0/empty: not passed) → `-c model_auto_compact_token_limit=<n>`.
+  `HANDLER_CODEX_AUTO_COMPACT_TOKENS` overrides it host-wide (0: never pass).
+- **C. Codex gets `<handler_context>`.** Same split as openai_agents
+  ([context-reuse.md](context-reuse.md)): AGENTS.md holds stable instructions only;
+  the block is prepended to the turn on a session's first turn and on change.
+  Codex compaction (rollout `compacted` line) clears `threads.context_hash`.
+- **D. Memory save reminder.** One hidden follow-up turn after a run that did work
+  without saving memory ([memory-kinds.md](memory-kinds.md), "Memory save
+  reminder"). Settings `memory.save_nudge` (true) and `memory.save_nudge_thread_types`
+  (`["chat"]`). Log: `memory nudge` with `saved`.
+- **Watch after deploy:** `codex usage` lines with `source=rollout` (a
+  `source=reported` WARNING on resumed sessions means the rollout wasn't found);
+  per-run input tokens back to the hundreds of thousands, not millions; compactions
+  near 150k; `memory nudge` with `saved=true` on chat runs; chat replies still
+  arriving before the reminder finishes.
+
 ## 2026-11-23 shared runtime Release 4 (Handler v68)
 
 - **Handler v68** (branch `release/shared-runtime-r4` at `8f1913a`: `main` `09a2bd8` +

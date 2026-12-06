@@ -128,8 +128,10 @@ async def build_instruction_components(
 
 
 # Harnesses that receive per-run sections as a user-role <handler_context>
-# input item instead of inside their instructions. Codex keeps them combined.
-CONTEXT_MESSAGE_HARNESSES = frozenset({"openai_agents"})
+# block instead of inside their instructions: openai_agents as its own input
+# item, Codex prepended to the turn's text (it reads AGENTS.md only when a
+# session starts, so per-run sections there went stale on resumed sessions).
+CONTEXT_MESSAGE_HARNESSES = frozenset({"openai_agents", "codex"})
 
 
 def context_as_message(harness: str | None) -> bool:

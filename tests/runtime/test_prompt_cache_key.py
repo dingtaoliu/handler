@@ -125,15 +125,19 @@ async def test_context_message_rules_are_stable_instructions(store, tmp_path):
     assert plan.context.endswith("</handler_context>")
 
 
-async def test_codex_keeps_combined_instructions(store, tmp_path):
+async def test_codex_splits_instructions_and_context_like_native(store, tmp_path):
     settings = SettingsService(store)
     memory = Memory(store, settings)
-    plan = await _executor(store, tmp_path, settings, memory)._plan(
-        _thread("chat:alice:1", ThreadType.CHAT, harness="codex"))
-    assert plan.context == ""
-    assert "You are talking with alice" in plan.instructions
-    assert "people/alice: Alice" in plan.instructions
-    assert "<handler_context>" not in plan.instructions
+    executor = _executor(store, tmp_path, settings, memory)
+    codex = await executor._plan(_thread("chat:alice:1", ThreadType.CHAT, harness="codex"))
+    native = await executor._plan(_thread("chat:alice:2", ThreadType.CHAT))
+    assert codex.context.startswith("<handler_context>")
+    assert "You are talking with alice" in codex.context
+    assert "people/alice: Alice" in codex.context
+    assert "people/alice: Alice" not in codex.instructions
+    assert "not from the person" in codex.instructions  # the context_rules line
+    assert codex.context == native.context
+    assert codex.auto_compact_tokens == 150_000
 
 
 async def test_tools_stable_text_and_model_change_the_key(store, tmp_path):

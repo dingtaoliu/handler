@@ -58,6 +58,8 @@ The section is versioned like the others and validated by `settings.MemorySettin
 | `index_recent_limit` | 30 | how many of the most recently updated other topics it lists |
 | `index_max_chars` | 4000 | the character cap on the index |
 | `relevant_max_chars` | 6000 | the character cap on run-start memory; 0 turns it off |
+| `save_nudge` | true | the memory save reminder (below) |
+| `save_nudge_thread_types` | `["chat"]` | thread types that get the reminder |
 
 **Crontal defaults.** Core's default is no kinds. Integrations can now give defaults for core sections through `Integration.settings_defaults()`, which is applied through `SettingsService.section_defaults`. The crontal integration (`integrations/crontal/memory_kinds.py`) provides three kinds; a legacy-wired instance with `CRONTAL_URL` gets them too:
 - `inquiry` (`inquiries/`): one per inquiry or RFQ, with status, buyer, line summary, quote state, open follow-ups and links to Crontal records;
@@ -150,6 +152,17 @@ curl -s -X POST -H "Authorization: Bearer $BSS_ADMIN_KEY" -H 'content-type: appl
 ```
 
 Check the dry run before running for real. The 6 denied saves were denied by a person, so include them only by id, after reviewing each one.
+
+## Memory save reminder (2026-11-30)
+
+On production the agent never saved memory on its own (50 chat runs by one user, 0 `memory_save` calls) despite the saving rules in the instructions. `run.py` now runs one hidden follow-up turn after a run that did work without saving:
+- **When:** the run completed (not failed or cancelled), `memory.save_nudge` is on, the thread type is in `save_nudge_thread_types`, the session id is known, and the turn did work: at least one command, file change, web search or tool call other than `memory_*`, `thread_set_title`, `task_get_outcome` and `ask_user`. Not when the turn called `memory_save` or `memory_rewrite` itself, or left an approval or a question waiting. Deterministic approval receipts never run the model, so never get one.
+- **How:** the reply is committed to the transcript first (the person sees it; a `run_event` `reply_committed` tells clients to refresh), then the same harness runs one turn in the same session with the same run id and MCP token, prompt `MEMORY_NUDGE_PROMPT` ("Before finishing: update memory with anything durable ... Reply with only DONE."), no images, no context block, timeout min(180 s, the run's). Memory writes go through the gateway like any other call.
+- **What is kept:** its USAGE events and tool calls go to the run's recorder, so `runs.usage`/`cost_usd` include it and the run's steps show the memory calls. Its text and reasoning are dropped: no transcript message, no step, no bus event. The run finishes (`run_finished`, lease released) after it.
+- **Never twice:** one reminder per run at most, and the reminder turn is never checked for a reminder. A failed reminder is logged and the run still completes. A compaction reported by the reminder turn clears `threads.context_hash` like one in the main turn.
+- **Log:** `memory nudge` (INFO) with `saved` (a successful `memory_save`/`memory_rewrite`), `tools`, `error`, and the turn's input/output tokens.
+- Works on both harnesses (it uses only `Harness.run`).
+- Caveats: a cancel during the reminder marks the run `cancelled` although its reply was already delivered; a lease lost during it abandons the run after the reply was saved, so the events may run again.
 
 ## Email intake copies in the mailbox store
 
