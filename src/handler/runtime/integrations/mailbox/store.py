@@ -217,25 +217,32 @@ class MailStore:
             cursor = await conn.execute(query.replace("?", "%s"), params)
             return cursor.rowcount
 
-    async def _script(self, statements: list[tuple[str, tuple]]) -> None:
+    async def _script(self, statements: list[tuple[str, tuple]], *,
+                      require_first_write: bool = False) -> bool:
         """Several writes in one transaction."""
         await self._ensure()
         if self._kind == "sqlite":
             def run(db):
                 db.execute("BEGIN IMMEDIATE")
                 try:
-                    for query, params in statements:
-                        db.execute(query, params)
+                    for index, (query, params) in enumerate(statements):
+                        cursor = db.execute(query, params)
+                        if index == 0 and require_first_write and not cursor.rowcount:
+                            db.commit()
+                            return False
                     db.commit()
                 except BaseException:
                     db.rollback()
                     raise
-            await self._store._call(run)
-            return
+                return True
+            return await self._store._call(run)
         async with self._store._conn() as conn:
             async with conn.transaction():
-                for query, params in statements:
-                    await conn.execute(query.replace("?", "%s"), params)
+                for index, (query, params) in enumerate(statements):
+                    cursor = await conn.execute(query.replace("?", "%s"), params)
+                    if index == 0 and require_first_write and not cursor.rowcount:
+                        return False
+        return True
 
     async def record_body_read(self, thread_key: str, run_id: str, message_id: str,
                                digest: str, start: int, end: int) -> None:
@@ -488,6 +495,12 @@ class MailStore:
 
     # ── messages ───────────────────────────────────────────────────────────
 
+    async def archive_page(self, mailbox_id: str, after: str, limit: int) -> list[dict[str, Any]]:
+        rows = await self._query(
+            "SELECT * FROM mail_messages WHERE account_id = ? AND id > ? "
+            "ORDER BY id LIMIT ?", (mailbox_id, after, limit))
+        return [_decode(row) for row in rows]
+
     async def find_message(self, mailbox_id: str, message_id: str) -> dict[str, Any] | None:
         rows = await self._query(
             f"SELECT {', '.join(SUMMARY_COLUMNS)} FROM mail_messages "
@@ -501,7 +514,7 @@ class MailStore:
             (folder, uidvalidity, uid, row_id))
 
     async def add_message(self, row: dict[str, Any], *, conversation: dict[str, Any],
-                          refs: list[str]) -> None:
+                          refs: list[str]) -> bool:
         """Insert the message, its refs and the conversation summary atomically."""
         values = _encode({**row, "created_at": row.get("created_at") or _now()})
         values["body_truncated"] = 1 if values.get("body_truncated") else 0
@@ -529,7 +542,7 @@ class MailStore:
             (row["account_id"], row["conversation_id"], conv.get("subject"),
              conv.get("norm_subject"), conv.get("participants"), conv.get("last_message_at"),
              _now())))
-        await self._script(statements)
+        return await self._script(statements, require_first_write=True)
 
     async def set_saved_dir(self, row_id: str, saved_dir: str) -> None:
         await self._execute("UPDATE mail_messages SET saved_dir = ? WHERE id = ?",

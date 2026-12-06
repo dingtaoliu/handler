@@ -27,6 +27,7 @@ from fastapi import HTTPException, Request
 
 from .store import sqlite as _sqlite  # noqa: F401  (sqlite must load first)
 from .store.sqlite_users import USER_ID, User, UsersStore
+from .types import ThreadType
 
 Via = Literal["admin_key", "user_token", "trusted_network"]
 ACT_AS_HEADER = "X-Handler-User"
@@ -50,12 +51,13 @@ class Principal:
 
 
 def can_see_thread(principal: Principal, thread_key: str) -> bool:
-    """Members see their own ``chat:`` threads and every shared thread."""
-    if principal.is_admin or not thread_key.startswith("chat:"):
+    """Members see their own private threads and all shared threads."""
+    if principal.is_admin:
         return True
-    return principal.user_id is not None and thread_key.startswith(
-        f"chat:{principal.user_id}:"
-    )
+    kind, separator, key = thread_key.partition(":")
+    if separator and kind in {ThreadType.CHAT, ThreadType.CRONTAL_MAIL}:
+        return principal.user_id is not None and key.startswith(f"{principal.user_id}:")
+    return True
 
 
 def _digest(value: str) -> bytes:

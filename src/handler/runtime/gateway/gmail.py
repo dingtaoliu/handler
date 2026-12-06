@@ -22,10 +22,11 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import mimetypes
 import re
 import uuid
-from collections.abc import Sequence
+from collections.abc import Awaitable, Sequence
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
@@ -53,6 +54,7 @@ from .google_oauth import (
 )
 
 API = "https://gmail.googleapis.com"
+logger = logging.getLogger("handler.runtime.gmail")
 USER_PATH = "/gmail/v1/users/me"
 MAX_RESULTS = 50
 MAX_BODY_CHARS = 20_000  # one message
@@ -235,6 +237,7 @@ class GmailTools:
         self._client = client or httpx.AsyncClient(timeout=60)
         self._owner_for = owner_for
         self._tool_scopes: dict[str, tuple[str, ...]] = {}
+        self.archive: Callable[[str, str, dict[str, Any]], Awaitable[None]] | None = None
 
     async def available_tool_names(self, ctx: RunContext) -> set[str]:
         """Check stored grants without refreshing credentials or making Gmail requests."""
@@ -247,14 +250,25 @@ class GmailTools:
     async def _api(self, ctx: RunContext, method: str, path: str, *,
                    params: dict[str, Any] | None = None, json_body: Any = None,
                    content: bytes | None = None, headers: dict[str, str] | None = None,
-                   upload: bool = False) -> Any:
-        owner = self._owner_for(ctx)
+                   upload: bool = False, archive: bool = False) -> Any:
+        return await self._request(
+            self._owner_for(ctx), method, path, params=params, json_body=json_body,
+            content=content, headers=headers, upload=upload,
+            archive=archive and ctx.thread_key.startswith("automation:"))
+
+    async def _request(self, owner: str, method: str, path: str, *,
+                       params: dict[str, Any] | None = None, json_body: Any = None,
+                       content: bytes | None = None, headers: dict[str, str] | None = None,
+                       upload: bool = False, archive: bool = False,
+                       expected_account: str | None = None) -> Any:
         url = f"{API}{'/upload' if upload else ''}{USER_PATH}{path}"
         for attempt in (1, 2):
             access = await self._credentials.resolve(CONNECTOR, owner)
             if access is None:
                 raise GmailError("Gmail is not connected for this user. Open handler's "
                                  "Connections tab and click Connect Google.")
+            if expected_account and (access.account or "").casefold() != expected_account.casefold():
+                raise GmailError("The Gmail account for this message is no longer connected")
             response = await self._client.request(
                 method, url, params=params, json=json_body, content=content,
                 headers={**access.headers, **(headers or {})})
@@ -266,7 +280,14 @@ class GmailTools:
                 raise NeedsReauth("Gmail answered 401 after a token refresh")
             if response.status_code >= 400:
                 raise GmailError(_api_error(response))
-            return response.json() if response.content else {}
+            result = response.json() if response.content else {}
+            if archive and self.archive is not None and access.account:
+                try:
+                    await self.archive(owner, access.account, result)
+                except Exception as exc:
+                    logger.warning("Gmail archive write failed", extra={"error_type": type(exc).__name__})
+                    raise GmailError("Could not archive Gmail results. Retry the read.") from None
+            return result
         raise AssertionError("unreachable")
 
     async def _scope_problem(self, ctx: RunContext, needs: tuple[str, ...]) -> str | None:
@@ -295,13 +316,14 @@ class GmailTools:
         except httpx.HTTPError as exc:
             return ToolResult(f"Gmail request failed: {exc}", is_error=True)
 
-    async def _get_messages(self, ctx: RunContext, ids: list[str]) -> list[dict[str, Any]]:
+    async def _get_messages(self, ctx: RunContext, ids: list[str], *,
+                            archive: bool = False) -> list[dict[str, Any]]:
         limit = asyncio.Semaphore(FETCH_CONCURRENCY)
 
         async def one(message_id: str) -> dict[str, Any]:
             async with limit:
                 return await self._api(ctx, "GET", f"/messages/{quote(message_id)}",
-                                       params={"format": "full"})
+                                       params={"format": "full"}, archive=archive)
 
         return list(await asyncio.gather(*(one(i) for i in ids)))
 
@@ -314,7 +336,7 @@ class GmailTools:
             params["pageToken"] = args["page_token"]
         listed = await self._api(ctx, "GET", "/messages", params=params)
         ids = [m["id"] for m in listed.get("messages") or []]
-        messages = await self._get_messages(ctx, ids)
+        messages = await self._get_messages(ctx, ids, archive=True)
         result: dict[str, Any] = {"messages": [summary(m) for m in messages],
                                   "result_size_estimate": listed.get("resultSizeEstimate", 0)}
         if listed.get("nextPageToken"):
@@ -339,12 +361,12 @@ class GmailTools:
         return out
 
     async def _read_message(self, ctx: RunContext, args: dict[str, Any]) -> ToolResult:
-        message, = await self._get_messages(ctx, [args["message_id"]])
+        message, = await self._get_messages(ctx, [args["message_id"]], archive=True)
         return ToolResult(self._render(ctx, message, MAX_BODY_CHARS))
 
     async def _read_thread(self, ctx: RunContext, args: dict[str, Any]) -> ToolResult:
         thread = await self._api(ctx, "GET", f"/threads/{quote(args['thread_id'])}",
-                                 params={"format": "full"})
+                                 params={"format": "full"}, archive=True)
         messages = thread.get("messages") or []
         limit = max(MIN_THREAD_MESSAGE_CHARS,
                     min(MAX_BODY_CHARS, MAX_THREAD_CHARS // max(len(messages), 1)))
@@ -353,7 +375,7 @@ class GmailTools:
 
     async def _get_attachment(self, ctx: RunContext, args: dict[str, Any]) -> ToolResult:
         message_id, wanted = args["message_id"], args["attachment_id"]
-        message, = await self._get_messages(ctx, [message_id])
+        message, = await self._get_messages(ctx, [message_id], archive=True)
         listed = attachments(message.get("payload") or {})
         # Gmail may hand out a different attachmentId on each fetch; also accept a part id.
         match = next((a for a in listed if wanted in (a["attachment_id"], a["part_id"])), None)
@@ -362,15 +384,7 @@ class GmailTools:
         filename = (args.get("filename") or (match or {}).get("filename")
                     or f"attachment-{wanted[:12]}")
         mime = (match or {}).get("mime_type") or mimetypes.guess_type(filename)[0]
-        if match and not match["attachment_id"]:
-            data = _b64decode(next(
-                p["body"]["data"] for p in _walk(message["payload"])
-                if p.get("partId") == match["part_id"]))
-        else:
-            attachment_id = match["attachment_id"] if match else wanted
-            body = await self._api(
-                ctx, "GET", f"/messages/{quote(message_id)}/attachments/{quote(attachment_id)}")
-            data = _b64decode(body.get("data", ""))
+        data = await self._attachment_bytes(self._owner_for(ctx), message, match, wanted)
         saved = self._save(ctx, message_id, filename, data)
         workspace = self._workspace_for(ctx.thread_key)
         text, error = await documents.capped_preview("gmail", workspace / saved,
@@ -384,6 +398,30 @@ class GmailTools:
             if len(text) > MAX_TEXT_CHARS:
                 result["text_truncated"] = True
         return ToolResult(result)
+
+    async def _attachment_bytes(self, owner: str, message: dict[str, Any],
+                                part: dict[str, Any] | None, fallback_id: str = "", *,
+                                expected_account: str | None = None) -> bytes:
+        if part is not None and not part["attachment_id"]:
+            return _b64decode(next(
+                p["body"]["data"] for p in _walk(message["payload"])
+                if p.get("partId") == part["part_id"] and (p.get("body") or {}).get("data")))
+        attachment_id = part["attachment_id"] if part is not None else fallback_id
+        body = await self._request(
+            owner, "GET", f"/messages/{quote(message['id'])}/attachments/{quote(attachment_id)}",
+            expected_account=expected_account)
+        return _b64decode(body.get("data", ""))
+
+    async def archived_attachment(self, owner: str, account: str, message_id: str,
+                                  part_id: str) -> bytes:
+        message = await self._request(
+            owner, "GET", f"/messages/{quote(message_id)}", params={"format": "full"},
+            expected_account=account)
+        part = next((item for item in attachments(message.get("payload") or {})
+                     if item["part_id"] == part_id), None)
+        if part is None:
+            raise GmailError("The archived attachment is no longer available in Gmail")
+        return await self._attachment_bytes(owner, message, part, expected_account=account)
 
     def _save(self, ctx: RunContext, message_id: str, name: str, data: bytes) -> str:
         workspace = self._workspace_for(ctx.thread_key)

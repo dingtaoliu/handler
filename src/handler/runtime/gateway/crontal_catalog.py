@@ -48,7 +48,8 @@ METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
 # Never reachable by the agent (refused, and left out of the catalog):
 # its own plumbing and site-admin tools.
 HIDDEN_PREFIXES = ("/api/v1/agent-access", "/api/v1/agent-mcp", "/api/v1/handler",
-                   "/api/v1/admin", "/api/v1/marketplace/query", "/api/v1/files/stats")
+                   "/api/v1/email/", "/api/v1/admin",
+                   "/api/v1/marketplace/query", "/api/v1/files/stats")
 # Contract keys already shown in the route's heading line.
 _HEADING_KEYS = ("method", "path", "summary", "has_schema")
 _PARAM = re.compile(r"<(?:\w+(?:\([^)]*\))?:)?(\w+)>")

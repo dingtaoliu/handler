@@ -1143,12 +1143,14 @@ async def _build_tenant_context(args, env, *, host, base_path, instance_name, re
         google_oauth = google_oauth_from_env(store, env=env)  # None unless GOOGLE_OAUTH_* are set
         google = (google_oauth, plan_limits,
                   parse_origins(env.get("HANDLER_RETURN_TO_ORIGINS", "")))
+        gmail_tools = None
         if google_oauth is not None:
-            gateway.register(GmailTools(
+            gmail_tools = GmailTools(
                 google_oauth,
                 workspace_for=lambda key: config.workspaces_dir / thread_slug(key),
                 owner_for=lambda ctx: (user_owner(ctx.user_id)
-                                       if ctx.user_id else INSTANCE_OWNER)))
+                                       if ctx.user_id else INSTANCE_OWNER))
+            gateway.register(gmail_tools)
 
         # Grants: a save in this process applies at once (settings listener); one
         # made elsewhere is picked up by the version check before each run.
@@ -1190,7 +1192,8 @@ async def _build_tenant_context(args, env, *, host, base_path, instance_name, re
             bus=bus, settings=settings, gateway=gateway, outbox=outbox,
             notifier=notifier, auth=auth, workspaces_dir=config.workspaces_dir,
             workspace_sync=workspace_sync, file_store=file_store, services=host,
-            extra={"on_tools_changed": tools_changed})
+            extra={"on_tools_changed": tools_changed, "google_oauth": google_oauth,
+                   "gmail_tools": gmail_tools})
         contributions = integrations.collect_runtime(
             integration_ctx, reserved_tools={spec.name for spec in gateway.specs()})
         for _, tool_set in contributions.tool_sets:

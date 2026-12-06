@@ -21,13 +21,18 @@ import logging
 from typing import Any
 from urllib.parse import quote
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
 
 from ... import documents
 from ...auth import Authenticator, Principal
+from ...gateway.credentials import NeedsReauth
+from ...gateway.gmail import GmailError
+from ...gateway.google_oauth import OAuthError
 from .config import PRESET_DEFAULTS, PRESETS, Mailbox, MailboxCreate, MailboxTest, MailboxUpdate
+from .gmail_archive import ArchivedGmailMailbox
 from .inbox import conversation_groups, split_quoted_text
 from .message import parse_message_file
 from .transport import MailError
@@ -60,7 +65,8 @@ def preset_for(email: str) -> dict[str, Any] | None:
     return {**PRESET_DEFAULTS, **preset, "domain": domain}
 
 
-def mailboxes_router(service, mail_store, poller, auth: Authenticator) -> APIRouter:
+def mailboxes_router(service, mail_store, poller, auth: Authenticator,
+                    gmail_archive=None) -> APIRouter:
     router = APIRouter()
 
     async def public(mailbox: Mailbox, *, detail: bool = False) -> dict[str, Any]:
@@ -85,26 +91,38 @@ def mailboxes_router(service, mail_store, poller, auth: Authenticator) -> APIRou
             or (principal.user_id is not None and principal.user_id == mailbox.owner_user_id)
         )
 
-    async def readable_mailbox(mailbox_id: str, principal: Principal) -> Mailbox:
+    async def readable_mailbox(mailbox_id: str, principal: Principal) -> Mailbox | ArchivedGmailMailbox:
+        if mailbox_id.startswith("gmail_") and gmail_archive is not None:
+            mailbox = next((m for m in await gmail_archive.visible_mailboxes(principal)
+                            if m.id == mailbox_id), None)
+            if mailbox is not None:
+                return mailbox
+            raise HTTPException(404, "mailbox not found")
         mailbox = await get(mailbox_id)
         if not can_read(mailbox, principal):
             raise HTTPException(404, "mailbox not found")
         return mailbox
 
-    def mailbox_summary(mailbox: Mailbox) -> dict:
+    def mailbox_summary(mailbox: Mailbox | ArchivedGmailMailbox) -> dict:
         return {"id": mailbox.id, "email": mailbox.email, "status": mailbox.status,
-                "last_sync_at": mailbox.last_sync_at}
+                "last_sync_at": mailbox.last_sync_at,
+                "provider": "gmail" if isinstance(mailbox, ArchivedGmailMailbox) else "imap"}
 
-    async def visible_mailboxes(principal: Principal) -> list[Mailbox]:
-        return [mailbox for mailbox in await mail_store.list_mailboxes()
-                if can_read(mailbox, principal)]
+    async def visible_mailboxes(principal: Principal) -> list[Mailbox | ArchivedGmailMailbox]:
+        mailboxes: list[Mailbox | ArchivedGmailMailbox] = [
+            mailbox for mailbox in await mail_store.list_mailboxes() if can_read(mailbox, principal)]
+        if gmail_archive is not None:
+            mailboxes.extend(await gmail_archive.visible_mailboxes(principal))
+        return mailboxes
 
     @router.get("/api/mailboxes/conversations")
     async def list_conversations(response: Response,
                                  offset: int = Query(0, ge=0),
                                  q: str = Query("", max_length=200),
+                                 exclude: list[str] = Query(default=[]),
                                  principal: Principal = Depends(auth.require_principal)):
-        mailboxes = await visible_mailboxes(principal)
+        excluded = set(exclude)
+        mailboxes = [m for m in await visible_mailboxes(principal) if m.id not in excluded]
         mailbox_ids = [mailbox.id for mailbox in mailboxes]
         limit = 40
         groups = conversation_groups(await mail_store.conversation_links(mailbox_ids))
@@ -144,12 +162,16 @@ def mailboxes_router(service, mail_store, poller, auth: Authenticator) -> APIRou
     @router.get("/api/mailboxes/{mailbox_id}/conversations/{conversation_id}")
     async def read_conversation(mailbox_id: str, conversation_id: str, response: Response,
                                 offset: int = Query(0, ge=0),
+                                exclude: list[str] = Query(default=[]),
                                 principal: Principal = Depends(auth.require_principal)):
-        mailbox = await readable_mailbox(mailbox_id, principal)
+        excluded = set(exclude)
+        mailboxes = {m.id: m for m in await visible_mailboxes(principal) if m.id not in excluded}
+        mailbox = mailboxes.get(mailbox_id)
+        if mailbox is None:
+            raise HTTPException(404, "mailbox not found")
         conversation = await mail_store.get_conversation(mailbox.id, conversation_id)
         if conversation is None:
             raise HTTPException(404, "conversation not found")
-        mailboxes = {m.id: m for m in await visible_mailboxes(principal)}
         key = (mailbox.id, conversation_id)
         groups = conversation_groups(await mail_store.conversation_links(list(mailboxes)))
         members = groups.get(key, [key])
@@ -180,10 +202,54 @@ def mailboxes_router(service, mail_store, poller, auth: Authenticator) -> APIRou
                 "messages": messages,
                 "next_offset": offset + limit if len(rows) > limit else None}
 
+    async def archive_mailbox(mailbox_id: str, principal: Principal) -> Mailbox:
+        mailbox = await get(mailbox_id)
+        if principal.user_id is None or principal.user_id != mailbox.owner_user_id:
+            raise HTTPException(404, "mailbox not found")
+        return mailbox
+
+    @router.get("/api/mailboxes/{mailbox_id}/archive")
+    async def export_archive(mailbox_id: str, response: Response,
+                             after: str = Query("", max_length=64),
+                             principal: Principal = Depends(auth.require_principal)):
+        mailbox = await archive_mailbox(mailbox_id, principal)
+        if not mailbox.enabled:
+            await poller.wait_mailbox_idle(mailbox.id)
+        limit = 20
+        rows = await mail_store.archive_page(mailbox.id, after, limit + 1)
+        fields = ("id", "conversation_id", "message_id", "folder", "uidvalidity", "uid",
+                  "subject", "from_addr", "from_name", "to_addrs", "cc_addrs", "refs",
+                  "in_reply_to", "date", "direction", "body_text", "body_truncated")
+        messages = [{**{key: row.get(key) for key in fields}, "attachments": [
+            {key: item.get(key) for key in ("index", "filename", "size", "content_type")}
+            for item in row.get("attachments") or []
+        ]} for row in rows[:limit]]
+        checkpoint = await mail_store.get_folder(mailbox.id, "INBOX")
+        response.headers["Cache-Control"] = "no-store"
+        return {
+            "mailbox": {"id": mailbox.id, "email": mailbox.email, "enabled": mailbox.enabled,
+                        "owner_user_id": mailbox.owner_user_id, "host": mailbox.imap_host,
+                        "port": mailbox.imap_port, "security": mailbox.imap_security,
+                        "username": mailbox.username},
+            "inbox": {key: checkpoint[key] for key in ("uidvalidity", "last_uid")}
+                     if checkpoint else None,
+            "messages": messages, "next_after": rows[limit - 1]["id"] if len(rows) > limit else None,
+        }
+
+    @router.get("/api/mailboxes/{mailbox_id}/archive/messages/{message_id}/attachments/{index}")
+    async def export_attachment(mailbox_id: str, message_id: str, index: int,
+                                principal: Principal = Depends(auth.require_principal)):
+        return await attachment_response(await archive_mailbox(mailbox_id, principal),
+                                         message_id, index)
+
     @router.get("/api/mailboxes/{mailbox_id}/messages/{message_id}/attachments/{index}")
     async def download_attachment(mailbox_id: str, message_id: str, index: int,
                                   principal: Principal = Depends(auth.require_principal)):
         mailbox = await readable_mailbox(mailbox_id, principal)
+        return await attachment_response(mailbox, message_id, index)
+
+    async def attachment_response(mailbox: Mailbox | ArchivedGmailMailbox,
+                                  message_id: str, index: int):
         row = await mail_store.get_message(message_id)
         if row is None or row["account_id"] != mailbox.id:
             raise HTTPException(404, "message not found")
@@ -191,6 +257,23 @@ def mailboxes_router(service, mail_store, poller, auth: Authenticator) -> APIRou
                      if item.get("index") == index), None)
         if meta is None:
             raise HTTPException(404, "attachment not found")
+        if isinstance(mailbox, ArchivedGmailMailbox):
+            if meta["size"] > service.max_message_bytes:
+                raise HTTPException(413, "attachment is too large")
+            try:
+                data = await gmail_archive.download(mailbox, meta)
+            except (GmailError, NeedsReauth, OAuthError, httpx.HTTPError):
+                raise HTTPException(502, "attachment unavailable from Gmail") from None
+            if len(data) > service.max_message_bytes:
+                raise HTTPException(413, "attachment is too large")
+        else:
+            data = await fetch_imap_attachment(mailbox, row, index)
+        return Response(data, media_type="application/octet-stream",
+                        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+                                 "Content-Disposition": "attachment; filename*=UTF-8''"
+                                 + quote(meta["filename"], safe="")})
+
+    async def fetch_imap_attachment(mailbox: Mailbox, row: dict, index: int) -> bytes:
         try:
             raw = await service.fetch_raw(mailbox, row)
             if len(raw) > service.max_message_bytes:
@@ -202,10 +285,7 @@ def mailboxes_router(service, mail_store, poller, auth: Authenticator) -> APIRou
             raise HTTPException(502, "attachment could not be read") from None
         if parsed.message_id != row["message_id"] or not 0 <= index < len(parsed.attachments):
             raise HTTPException(404, "attachment not found")
-        return Response(parsed.attachments[index].data, media_type="application/octet-stream",
-                        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
-                                 "Content-Disposition": "attachment; filename*=UTF-8''"
-                                 + quote(meta["filename"], safe="")})
+        return parsed.attachments[index].data
 
     @router.get("/api/mailboxes")
     async def list_mailboxes(_p: Principal = Depends(auth.require_principal)):

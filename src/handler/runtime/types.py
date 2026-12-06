@@ -35,6 +35,7 @@ class ThreadType(StrEnum):
     CHAT = "chat"
     GMAIL = "gmail"
     AUTOMATION = "automation"
+    CRONTAL_MAIL = "crontal_mail"  # email archived by Crontal, per owner and conversation
     CRONTAL = "crontal"  # Crontal notifications (RFQs, bids, ...), per entity
     EMAIL = "email"  # mail forwarded to the intake address, per email conversation
     MAIL = "mail"  # IMAP mailbox integration, per mailbox conversation

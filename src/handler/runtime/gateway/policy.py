@@ -35,7 +35,7 @@ DEFAULT_RISK_DECISIONS = {
 }
 
 # Thread types (the thread key's prefix) whose turns carry outside input.
-UNTRUSTED_THREAD_TYPES = frozenset({"email", "crontal", "gmail", "mail"})
+UNTRUSTED_THREAD_TYPES = frozenset({"email", "crontal", "crontal_mail", "gmail", "mail"})
 # write_internal actions that stay inside the thread or the merchant, so they
 # may still run unasked there. Every other write_internal (memory, automations,
 # future tools) persists into what other threads read and needs approval.
