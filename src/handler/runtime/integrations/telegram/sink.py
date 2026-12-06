@@ -41,13 +41,14 @@ def from_telegram(trigger: list[dict[str, Any]]) -> bool:
     return not any(item.get("type") == "chat.message" for item in trigger)
 
 
-def web_pointer(url: str, what: str) -> str:
+def web_pointer(url: str, what: str, app_name: str = "the Handler web app") -> str:
     if url:
         return f"{what} in the web app: {url}/app#chat"
-    return f"{what} in the Handler web app."
+    return f"{what} in {app_name}."
 
 
-def compose_reply(data: dict[str, Any], web_url: str, *, buttons: bool = False) -> str:
+def compose_reply(data: dict[str, Any], web_url: str, *, buttons: bool = False,
+                  app_name: str = "the Handler web app") -> str:
     """The Markdown sent for a finished run ("" when there is nothing to say). With
     `buttons`, waiting approvals and questions are left out: each is sent as its
     own message with buttons (prompts.py)."""
@@ -60,7 +61,7 @@ def compose_reply(data: dict[str, Any], web_url: str, *, buttons: bool = False) 
         if len(error) > MAX_ERROR_CHARS:
             error = error[:MAX_ERROR_CHARS - 1] + "…"
         parts.append(f"Sorry, that didn't work ({error}). "
-                     + web_pointer(web_url, "You can retry it"))
+                     + web_pointer(web_url, "You can retry it", app_name))
     if buttons:
         return "\n\n".join(parts)
     approvals = data.get("approvals") or []
@@ -75,9 +76,9 @@ def compose_reply(data: dict[str, Any], web_url: str, *, buttons: bool = False) 
             line += "\nOptions: " + " / ".join(options)
         parts.append(line)
     if approvals:
-        parts.append(web_pointer(web_url, "Approve or decline it"))
+        parts.append(web_pointer(web_url, "Approve or decline it", app_name))
     elif questions:
-        parts.append(web_pointer(web_url, "Answer it"))
+        parts.append(web_pointer(web_url, "Answer it", app_name))
     return "\n\n".join(parts)
 
 
@@ -92,6 +93,8 @@ class TelegramSink:
         config = self.service.config
         if not self.service.token or (config is not None and not config.enabled):
             return False
+        if self.service.shared is not None and config is not None and not config.users:
+            return False  # shared bot: nobody in this tenant is linked
         if event.type == RUN_FINISHED:
             trigger = event.data.get("trigger") or []
             if (THREAD_KEY.match(str(event.data.get("thread_key") or ""))
@@ -129,7 +132,8 @@ class TelegramSink:
             return  # the chat is no longer this user's (mapping changed)
         self.service.stop_typing(chat_id)
         buttons = self._buttons()
-        text = compose_reply(data, self.service.web_url(config), buttons=buttons)
+        text = compose_reply(data, self.service.web_url(config), buttons=buttons,
+                             app_name=self.service.app_name)
         if text:
             await self.service.send_markdown(chat_id, text, delivery_key=payload["key"])
         if buttons:

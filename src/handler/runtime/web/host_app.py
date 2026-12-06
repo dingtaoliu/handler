@@ -19,6 +19,7 @@ from fastapi import FastAPI
 
 from ..gateway.api import approvals_router, questions_router
 from ..integrations.registry import IntegrationRegistry, host_routers, route_group, route_keys
+from ..integrations.telegram.connections_api import telegram_connections_router
 from ..tenancy.routing import (
     RouteGroups,
     TenantAuth,
@@ -93,6 +94,9 @@ def create_routed_app(mcp: Any, integrations: IntegrationRegistry) -> FastAPI:
         log_file=value("log_file"), artifact_store=part("artifact_store"),
         outbox=part("outbox")))
     app.include_router(google_router_for(value("google"), auth))
+    # Each user's link to the shared Crontal Telegram bot (none: not configured).
+    app.include_router(telegram_connections_router(
+        lambda: getattr(current_context().parts, "telegram", None), auth))
     app.include_router(ui_manifest_router(part("integrations"), auth))
 
     groups = RouteGroups()

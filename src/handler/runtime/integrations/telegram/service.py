@@ -79,7 +79,9 @@ class TelegramService:
                  uploads: Any = None, users: Any = None, public_url: str = "",
                  gateway: Any = None, questions: Any = None,
                  transport: Any = None, wall: Callable[[], datetime] = utcnow,
-                 long_poll_seconds: int = LONG_POLL_SECONDS) -> None:
+                 long_poll_seconds: int = LONG_POLL_SECONDS, shared: Any = None,
+                 limits: Any = None,
+                 crontal_identity: Any = None) -> None:
         from ...uploads import MAX_FILE_BYTES
 
         self.core = store
@@ -97,6 +99,19 @@ class TelegramService:
         self.wall = wall
         self.long_poll_seconds = long_poll_seconds
         self.max_file_bytes = MAX_FILE_BYTES
+        # The shared Crontal bot (shared.py) when this tenant talks through it: the
+        # user mapping is then its link table, not this tenant's config, and the
+        # bot never polls (Telegram calls the host's webhook).
+        self.shared = shared
+        self.limits = limits  # LiveLimits on registry tenants (the plan's `telegram`)
+        self.crontal_identity = crontal_identity
+        self.help_text = HELP_TEXT
+        self.app_name = "the Handler web app"
+        if shared is not None:
+            from .shared import SHARED_HELP_TEXT
+
+            self.help_text = SHARED_HELP_TEXT
+            self.app_name = "Crontal"
         self.config: TelegramConfig | None = None  # last read (the sink's accepts)
         self.status: dict[str, Any] = {"state": "idle"}
         self._failures = 0
@@ -118,10 +133,35 @@ class TelegramService:
         return BotApi(self.token, transport=self.transport)
 
     async def load_config(self) -> TelegramConfig:
+        if self.shared is not None:
+            links = await self.shared.links.for_tenant(self.tenant, self.shared.bot_key)
+            self.config = TelegramConfig(
+                enabled=self.plan_allows(),
+                users={str(link.telegram_user_id): link.user_id for link in links})
+            return self.config
         self.config = await self.store.get_config()
         return self.config
 
+    def plan_allows(self) -> bool:
+        """Whether the tenant's plan includes Telegram (always, off the registry)."""
+        return self.limits is None or bool(getattr(self.limits.current, "telegram", True))
+
+    async def company_name(self) -> str | None:
+        """The merchant's name from Crontal, if known (best effort, a few seconds)."""
+        identity = self.crontal_identity
+        if identity is None:
+            return None
+        cached = getattr(identity, "cached", None)
+        if cached is None:
+            try:
+                cached = await asyncio.wait_for(identity.get(), 5.0)
+            except Exception:  # noqa: BLE001 - the confirmation just leaves it out
+                return None
+        return getattr(cached, "merchant_name", None) or None
+
     async def save_config(self, config: TelegramConfig) -> TelegramConfig:
+        if self.shared is not None:
+            raise RuntimeError("the shared bot's mapping is its link table")
         await self.store.put_config(config)
         self.config = config
         if config.enabled and self.token:
@@ -288,7 +328,7 @@ class TelegramService:
                     return
                 text = rest
             elif command in ("/start", "/help"):
-                await self._reply(chat_id, HELP_TEXT)
+                await self._reply(chat_id, self.help_text)
                 return
         attachments: list[str] = []
         file_ref = _file_of(message)
