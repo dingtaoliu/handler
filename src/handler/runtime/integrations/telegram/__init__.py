@@ -12,6 +12,10 @@ One bot per instance, off until all three are set:
 - output: the `telegram` sink sends chat replies and notifications (sink.py);
 - HTTP: `/api/telegram` admin API (routes.py), served to instances that enable it;
 - UI: a Connections entry.
+
+The shared Crontal bot (one bot for every registry tenant, webhook, self-service
+linking) is not this integration: see shared.py. It reuses TelegramService and the
+sink for each tenant.
 """
 
 from __future__ import annotations
