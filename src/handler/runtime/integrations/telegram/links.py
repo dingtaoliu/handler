@@ -32,6 +32,7 @@ from ...types import utcnow
 SHARED_BOT = "shared"
 CODE_TTL_SECONDS = 600
 CODE_BYTES = 24  # 192 bits; token_urlsafe -> 32 characters of [A-Za-z0-9_-]
+LINK_REDEMPTION_LOCK = 7_283_003
 
 _C = CONTROL_SCHEMA
 LINKS_DDL = f"""
@@ -140,13 +141,22 @@ class TelegramLinks:
             "ORDER BY linked_at", (bot, tenant))
         return [_link(row) for row in rows]
 
-    async def link(self, telegram_user_id: int, tenant: str, user_id: str, chat_id: int,
-                   username: str | None, first_name: str | None,
-                   bot: str = SHARED_BOT) -> tuple[Link, list[Link]]:
-        """Link the account to the user, replacing either side's old link. Returns the
-        new link and the links it replaced."""
+    async def redeem(self, pending: PendingCode, telegram_user_id: int, chat_id: int,
+                     username: str | None, first_name: str | None,
+                     bot: str = SHARED_BOT) -> tuple[Link, list[Link]] | None:
+        """Spend a valid code and replace either side's old link in one transaction."""
         await self.setup()
         async with self.hub.pool.connection() as conn:
+            # Concurrent link requests can replace the same account or user.
+            await conn.execute("SELECT pg_advisory_xact_lock(%s)", (LINK_REDEMPTION_LOCK,))
+            cursor = await conn.execute(
+                f"DELETE FROM {_C}.telegram_link_codes WHERE code = %s AND bot = %s "
+                "AND expires_at > %s RETURNING tenant, user_id",
+                (pending.code, bot, self.wall()))
+            owner = await cursor.fetchone()
+            if owner is None:
+                return None
+            tenant, user_id = owner["tenant"], owner["user_id"]
             cursor = await conn.execute(
                 f"DELETE FROM {_C}.telegram_links WHERE bot = %s AND "
                 "(telegram_user_id = %s OR (tenant = %s AND user_id = %s)) RETURNING *",
@@ -159,10 +169,6 @@ class TelegramLinks:
                 (bot, int(telegram_user_id), tenant, user_id, int(chat_id), username,
                  first_name, self.wall()))
             created = _link(await cursor.fetchone())
-            # The user's own pending code is spent with it.
-            await conn.execute(
-                f"DELETE FROM {_C}.telegram_link_codes WHERE bot = %s AND tenant = %s "
-                "AND user_id = %s", (bot, tenant, user_id))
         return created, [old for old in replaced
                          if (old.telegram_user_id, old.tenant, old.user_id)
                          != (created.telegram_user_id, created.tenant, created.user_id)]
@@ -227,15 +233,19 @@ class TelegramLinks:
         return (PendingCode(rows[0]["code"], tenant, user_id, rows[0]["expires_at"])
                 if rows else None)
 
-    async def take_code(self, code: str, bot: str = SHARED_BOT) -> PendingCode | None:
-        """Spend a code: its owner if it is this bot's and unexpired, else None. A code
-        is deleted on first use, whether or not it had expired."""
+    async def find_code(self, code: str, bot: str = SHARED_BOT) -> PendingCode | None:
+        """Look up a code's owner so the webhook can check their eligibility."""
         if not code or len(code) > 64:
             return None
         rows = await self._rows(
-            f"DELETE FROM {_C}.telegram_link_codes WHERE code = %s AND bot = %s "
-            "RETURNING *", (code, bot))
+            f"SELECT * FROM {_C}.telegram_link_codes WHERE code = %s AND bot = %s",
+            (code, bot))
         if not rows or rows[0]["expires_at"] <= self.wall():
             return None
         row = rows[0]
         return PendingCode(row["code"], row["tenant"], row["user_id"], row["expires_at"])
+
+    async def discard_code(self, pending: PendingCode, bot: str = SHARED_BOT) -> None:
+        await self._rows(
+            f"DELETE FROM {_C}.telegram_link_codes WHERE code = %s AND bot = %s",
+            (pending.code, bot))

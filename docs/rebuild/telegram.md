@@ -229,12 +229,9 @@ side is the same `TelegramService` and sink as a per-instance bot, built in
    | `HANDLER_TELEGRAM_SHARED_WEBHOOK_SECRET` | 16-256 random characters of `A-Z a-z 0-9 _ -`, e.g. `python -c "import secrets; print(secrets.token_urlsafe(32))"` |
    | `HANDLER_TELEGRAM_SHARED_BOT_USERNAME` | optional: the bot's username without `@`. Unset, it is read once with `getMe` |
 
-   ```bash
-   heroku config:set -a crontal-agent \
-     HANDLER_TELEGRAM_SHARED_BOT_TOKEN="$(pbpaste)"          # copy the token first
-   heroku config:set -a crontal-agent \
-     HANDLER_TELEGRAM_SHARED_WEBHOOK_SECRET="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-   ```
+   Set these in the Heroku Dashboard under crontal-agent → Settings → Config Vars.
+   If the BotFather token was shared in chat, revoke it in BotFather and use the
+   replacement.
 
    Both are host-only (`_HOST_ONLY_ENV` in `server.py`): no tenant, harness or API is
    given them, and the token is redacted from request logs and errors. The bot is on
@@ -245,7 +242,7 @@ side is the same `TelegramService` and sink as a per-instance bot, built in
    whenever the host's public URL or the secret changes):
 
    ```bash
-   HANDLER_URL=https://crontal-agent.herokuapp.com deploy/telegram-webhook.sh set
+   HANDLER_URL=https://crontal-agent-940cc88dda66.herokuapp.com deploy/telegram-webhook.sh set
    deploy/telegram-webhook.sh info     # url, pending_update_count, last_error_message
    ```
 
@@ -293,7 +290,7 @@ secret (constant-time compare). Each update is handled in the request:
   presser's tenant's own `telegram_prompts` table, and must match the chat and
   message it was sent to, so a token from another tenant, chat or user is "no longer
   valid".
-- An unlinked sender gets one reply pointing to Crontal → Settings → Telegram, at
+- An unlinked sender gets one reply pointing to Crontal → Settings → Email → Telegram, at
   most once per 10 minutes per sender (`/start` without a code is always answered).
   An unlinked button press is answered with a toast.
 - A failure answers 500, so Telegram retries the update. Repeats are harmless: a
@@ -307,8 +304,8 @@ secret (constant-time compare). Each update is handled in the request:
    random (192 bits), single use, and expires after 10 minutes. A new start replaces
    the user's pending code.
 2. The user opens the link; Telegram opens the bot and sends `/start <code>`.
-3. The bot spends the code (deleted on first use, expired or not), checks that the
-   tenant still has a paid plan and the user still exists, writes the link, records
+3. The bot checks that the code is valid, the tenant still has a paid plan, and the
+   user still exists. It spends the code and writes the link in one transaction, records
    the chat (so notifications reach it before the first message) and replies
    "Connected to Crontal as <name> (<company>)". The company is the merchant name
    from Crontal's identity, when known.
@@ -391,4 +388,4 @@ same thread keys.
 - Telegram may deliver updates for one chat concurrently (up to `max_connections`);
   two messages sent within moments can be queued in either order.
 - A tenant disabled in the registry answers "isn't available right now".
-- No Settings UI in Handler's own web app; Crontal's Settings → Telegram is the UI.
+- Users manage their link under Crontal → Settings → Email → Telegram.

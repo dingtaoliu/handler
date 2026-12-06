@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Register, inspect or remove the shared Crontal Telegram bot's webhook.
 #
-#   HANDLER_URL=https://crontal-agent.herokuapp.com deploy/telegram-webhook.sh set
+#   HANDLER_URL=https://crontal-agent-940cc88dda66.herokuapp.com deploy/telegram-webhook.sh set
 #   deploy/telegram-webhook.sh info
 #   deploy/telegram-webhook.sh delete
 #
@@ -17,7 +17,7 @@ MODULE=handler.runtime.integrations.telegram.webhook
 
 case "$COMMAND" in
   set)
-    URL="${HANDLER_URL:?set HANDLER_URL, e.g. https://crontal-agent.herokuapp.com}"
+    URL="${HANDLER_URL:?set HANDLER_URL to the public origin shown by heroku apps:info}"
     exec heroku run --no-tty -a "$APP" -- python -m "$MODULE" set --url "${URL%/}/telegram/webhook" ;;
   info|delete)
     exec heroku run --no-tty -a "$APP" -- python -m "$MODULE" "$COMMAND" ;;

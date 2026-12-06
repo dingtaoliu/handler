@@ -56,7 +56,7 @@ MAX_NOTICE_SENDERS = 10_000
 MAX_UPDATE_ATTEMPTS = 3  # an update that keeps failing is answered 200 and skipped
 USERNAME_RETRY_SECONDS = 60.0
 
-SETTINGS_PATH = "Crontal → Settings → Telegram"
+SETTINGS_PATH = "Crontal → Settings → Email → Telegram"
 UNLINKED_TEXT = ("This is Crontal's assistant. To use it here, connect your Telegram "
                  f"account in {SETTINGS_PATH}.")
 BAD_CODE_TEXT = ("This connect link has expired or was already used. Open "
@@ -287,28 +287,35 @@ class SharedBot:
     async def _link(self, message: dict[str, Any], sender: dict[str, Any], code: str) -> None:
         chat_id = message["chat"]["id"]
         telegram_user_id = int(sender["id"])
-        pending = await self.links.take_code(code)
+        pending = await self.links.find_code(code)
         if pending is None:
             await self.say(chat_id, BAD_CODE_TEXT)
             return
         async with self.tenants.use(pending.tenant) as context:
             service = _service_of(context)
             if service is None or service.shared is not self:
+                await self.links.discard_code(pending)
                 await self.say(chat_id, UNAVAILABLE_TEXT)
                 return
             token = set_current_tenant(context.name)
             try:
                 if not service.plan_allows():
+                    await self.links.discard_code(pending)
                     await self.say(chat_id, PLAN_TEXT)
                     return
                 user = (await service.users.get_user(pending.user_id)
                         if service.users is not None else None)
                 if service.users is not None and (user is None or user.disabled):
+                    await self.links.discard_code(pending)
                     await self.say(chat_id, UNAVAILABLE_TEXT)
                     return
-                link, replaced = await self.links.link(
-                    telegram_user_id, pending.tenant, pending.user_id, chat_id,
+                result = await self.links.redeem(
+                    pending, telegram_user_id, chat_id,
                     sender.get("username"), sender.get("first_name"))
+                if result is None:
+                    await self.say(chat_id, BAD_CODE_TEXT)
+                    return
+                link, replaced = result
                 # The chat is known at once, so notifications reach it before any message.
                 await service.store.remember_chat(
                     str(chat_id), pending.user_id, str(telegram_user_id),

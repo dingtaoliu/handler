@@ -184,6 +184,28 @@ async def test_not_configured_without_the_shared_bot(base_env, fake):  # noqa: F
         assert (await hook(client, fake.message("hi", user=1))).status_code == 404
 
 
+async def test_webhook_can_retry_link_after_database_error(env, pg_dsn, fake):
+    async with serve(env) as (app, client):
+        await tenant(client, 1, ["alice", "bob"])
+        await connect(client, fake, 1, "bob", 1001)
+        pending = await start(client, 1, "alice")
+        update = fake.message(f"/start {code_of(pending['url'])}", user=1001)
+        execute(pg_dsn, "ALTER TABLE handler_control.telegram_links ADD CONSTRAINT "
+                        "test_link_failure CHECK (user_id <> 'alice')")
+
+        with pytest.raises(psycopg.errors.CheckViolation):
+            await hook(client, update)
+        assert (await status(client, 1, "alice"))["pending"] == pending
+        assert (await status(client, 1, "bob"))["link"]["telegram_user_id"] == 1001
+
+        execute(pg_dsn, "ALTER TABLE handler_control.telegram_links "
+                        "DROP CONSTRAINT test_link_failure")
+        assert (await hook(client, update)).status_code == 200
+        assert (await status(client, 1, "alice"))["link"]["telegram_user_id"] == 1001
+        assert (await status(client, 1, "alice"))["pending"] is None
+        assert (await status(client, 1, "bob"))["link"] is None
+
+
 # ── routing ────────────────────────────────────────────────────────────────
 
 
