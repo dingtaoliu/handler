@@ -18,7 +18,7 @@ _PANEL_ROUTES = re.compile(
     r"^/(healthz|mcp(/.*)?|ingest/.*|api/("
     r"chat(/options)?|limits/inputs|threads(/.*)?|runs/.*|tasks(/.*)?|approvals(/.*)?"
     r"|questions(/.*)?|notifications(/.*)?|uploads(/.*)?|me|users(/[^/]+)?"
-    r"|mailboxes(/.*)?|connections/google(/.*)?))$")
+    r"|mailboxes(/.*)?|connections/google(/.*)?|connections/telegram(/.*)?))$")
 
 
 def allowed_without_console(path: str) -> bool:

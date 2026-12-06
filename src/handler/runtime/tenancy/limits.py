@@ -15,7 +15,8 @@ from typing import Any
 PLAN_LIMITS_ENV = "HANDLER_PLAN_LIMITS"
 LIMIT_KEYS = frozenset({"monthly_inputs", "fix_model", "model", "max_run_tokens",
                         "max_run_turns", "connected_mail", "email", "automations", "at_limit", "allow_codex", "strict_grants",
-                        "console", "max_upload_bytes", "max_workspace_bytes"})
+                        "console", "max_upload_bytes", "max_workspace_bytes",
+                        "telegram"})
 _INT_KEYS = ("monthly_inputs", "max_run_tokens", "max_run_turns", "max_upload_bytes",
              "max_workspace_bytes")
 DEFAULT_PLAN_TABLE: dict[str, dict[str, Any]] = {
@@ -23,7 +24,8 @@ DEFAULT_PLAN_TABLE: dict[str, dict[str, Any]] = {
     "free": {"monthly_inputs": 50, "at_limit": "drop", "fix_model": True, "model": "gpt-6.1-terra",
              "max_run_tokens": 200_000, "max_run_turns": 15, "connected_mail": False,
              "email": False, "automations": False, "allow_codex": False,
-             "strict_grants": True, "console": False, "max_upload_bytes": 100 * 1024 * 1024,
+             "strict_grants": True, "console": False, "telegram": False,
+             "max_upload_bytes": 100 * 1024 * 1024,
              "max_workspace_bytes": 200 * 1024 * 1024},
 }
 # What happens to an event type at the limit. Anything not listed is internal
@@ -50,6 +52,7 @@ class PlanLimits:
     allow_codex: bool = True
     strict_grants: bool = False
     console: bool = True
+    telegram: bool = True  # the shared Crontal Telegram bot (paid only)
     max_upload_bytes: int | None = None
     max_workspace_bytes: int | None = None
 
@@ -131,7 +134,7 @@ def upgrade_required(feature: str, limits: PlanLimits) -> dict[str, Any]:
     """The stable body of a 403 for a channel this plan doesn't include."""
     what = {"mailbox": "Connected mailboxes are", "gmail": "Gmail connections are",
             "console": "The assistant admin console is", "email": "Email is",
-            "automations": "Automations are"}[feature]
+            "automations": "Automations are", "telegram": "Telegram is"}[feature]
     return {"error": "plan_requires_upgrade", "feature": feature, "plan": limits.plan,
             "message": f"{what} not included in the {limits.plan} plan. Upgrade to use it."}
 
