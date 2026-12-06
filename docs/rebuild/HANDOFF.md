@@ -1,5 +1,15 @@
 # Handoff: handler rebuild
 
+## 2026-12-06 shared Telegram notification delivery
+
+- Handler **v75** at `d5bc5c3`, image `1a341c1e3463` (2,152,041,767 bytes),
+  stops forwarding Crontal notifications to @CrontalBot. The sink also skips
+  notification deliveries queued before the release. Replies and approval or
+  question prompts from Telegram conversations go through the usual path.
+- No config or schema changes. Rollback is **v74**. The Handler runtime suite
+  passed with 1,858 tests and five skips. The signed webhook, paid main
+  workspace connection status, and root, main, bss, and yeup health checks passed.
+
 ## 2026-12-06 shared Crontal Telegram bot MVP
 
 - Handler **v74** runs `feat/telegram-shared-bot` at `2c419b3` with image
