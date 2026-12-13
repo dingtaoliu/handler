@@ -1,5 +1,7 @@
 # Handler
 
+@AGENTS.md
+
 Autonomous personal agent framework. The user owns the event loop, Handler provides composable components.
 
 ## Quick Reference
