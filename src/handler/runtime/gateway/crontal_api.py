@@ -49,6 +49,7 @@ from .crontal_identity import (
     CrontalIdentityClient,
     IdentityUnavailable,
     crontal_identity,
+    mail_run,
     on_behalf_of,
 )
 
@@ -325,7 +326,7 @@ class CrontalApiTools:
         elif "json" in args and args["json"] is not None:
             kwargs["json"] = args["json"]
         try:
-            response = await self._send(obo, method, path, kwargs)
+            response = await self._send(obo, method, path, kwargs, mail_run(ctx))
         except PermissionError as exc:
             return ToolResult(str(exc), is_error=True)
         except httpx.HTTPError as exc:
@@ -370,12 +371,15 @@ class CrontalApiTools:
         return form
 
     async def _send(self, obo: str | None, method: str, path: str,
-                    kwargs: dict[str, Any]) -> httpx.Response:
+                    kwargs: dict[str, Any], mail_run_id: str | None = None) -> httpx.Response:
         for refresh in (False, True):
             token = await self._jwt(obo, refresh=refresh)
+            headers = {"Authorization": f"Bearer {token}"}
+            if mail_run_id:
+                headers["X-Crontal-Mail-Run"] = mail_run_id
             response = await self._client.request(
                 method, f"{self.base_url}{path}",
-                headers={"Authorization": f"Bearer {token}"}, **kwargs)
+                headers=headers, **kwargs)
             if response.status_code != 401 or refresh:
                 return response
         return response

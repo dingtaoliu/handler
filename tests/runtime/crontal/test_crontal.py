@@ -90,6 +90,11 @@ async def test_credentials_act_as_the_ai_identity():
     access = await creds.resolve("crontal", "crontal-ai:obo:17")
     assert access.headers == {"Authorization": "Bearer agent-tok", "X-Crontal-User": "501",
                               "X-Crontal-On-Behalf-Of": "17"}
+    for prefix in ("crontal_mail", "mail", "email", "gmail"):
+        ctx = RunContext(run_id="run-42", thread_key=f"{prefix}:17:a", user_id="17")
+        access = await creds.resolve("crontal", crontal_owner(ctx))
+        assert access.headers["X-Crontal-Mail-Run"] == "run-42"
+        assert "X-Crontal-On-Behalf-Of" not in access.headers
     # Never a person, whatever owner string reaches it.
     assert await creds.resolve("crontal", "user:17") is None
     assert await creds.resolve("crontal", "instance") is None
@@ -100,7 +105,7 @@ def test_owner_is_always_the_ai_identity():
     assert crontal_owner(RunContext(run_id="r", thread_key="chat:17:a", user_id="17",
                                     acting_as="17")) == "crontal-ai:obo:17"
     assert crontal_owner(RunContext(run_id="r", thread_key="email:x", user_id="1",
-                                    acting_as="1")) == "crontal-ai"
+                                    acting_as="1")) == "crontal-ai:mail:r"
     assert crontal_owner(RunContext(run_id="r", thread_key="automation:x")) == "crontal-ai"
 
 

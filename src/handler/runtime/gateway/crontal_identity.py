@@ -117,6 +117,13 @@ def crontal_identity(base_url: str, agent_token: str, *,
     return _SHARED[key]
 
 
+def mail_run(ctx: RunContext) -> str | None:
+    """Correlate automated intake with the owner's later notification callback."""
+    if (ctx.thread_key or "").partition(":")[0] in {"crontal_mail", "mail", "email", "gmail"}:
+        return ctx.run_id
+    return None
+
+
 def on_behalf_of(ctx: RunContext | None) -> str | None:
     """The person a run works for, sent to Crontal for audit: the chatting
     user on chat threads only (background threads work for the merchant).

@@ -17,14 +17,17 @@ from .crontal_identity import (
     CrontalIdentityClient,
     IdentityUnavailable,
     crontal_identity,
+    mail_run,
     on_behalf_of,
 )
 from .upstream import UpstreamConnector
 
 # Owner strings for the upstream connector: the AI user, optionally noting
-# the person a chat run works for ("crontal-ai" or "crontal-ai:obo:17").
+# the mail run for notification correlation or the person a chat run works for ("crontal-ai" or "crontal-ai:obo:17").
 AI_OWNER = "crontal-ai"
 _OBO = ":obo:"
+_MAIL = ":mail:"
+
 
 def _status_outward(args: dict[str, Any]) -> str | None:
     """Any status but draft makes the RFQ visible to suppliers (or notifies them)."""
@@ -73,6 +76,7 @@ class CrontalCredentials:
         self.identity = identity or crontal_identity(crontal_base_url(url), agent_token)
 
     async def resolve(self, connector: str, owner: str) -> UpstreamAccess | None:
+        owner, _, run_id = owner.partition(_MAIL)
         if owner != AI_OWNER and not owner.startswith(AI_OWNER + _OBO):
             return None
         try:
@@ -81,6 +85,8 @@ class CrontalCredentials:
             raise PermissionError(f"No Crontal AI identity for this instance: {exc}") from exc
         headers = {"Authorization": f"Bearer {self._token}",
                    "X-Crontal-User": identity.user_id}
+        if run_id:
+            headers["X-Crontal-Mail-Run"] = run_id
         obo = owner.partition(_OBO)[2]
         if obo:
             headers[ON_BEHALF_OF_HEADER] = obo
@@ -93,7 +99,9 @@ class CrontalCredentials:
 
 def crontal_owner(ctx: RunContext) -> str:
     obo = on_behalf_of(ctx)
-    return f"{AI_OWNER}{_OBO}{obo}" if obo else AI_OWNER
+    owner = f"{AI_OWNER}{_OBO}{obo}" if obo else AI_OWNER
+    run = mail_run(ctx)
+    return f"{owner}{_MAIL}{run}" if run else owner
 
 
 def crontal_connector(url: str, agent_token: str) -> UpstreamConnector:

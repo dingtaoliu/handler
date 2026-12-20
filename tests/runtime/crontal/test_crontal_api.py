@@ -133,6 +133,8 @@ async def test_background_threads_act_as_the_ai_user_without_obo(setup):
                 RunContext(run_id="r4", thread_key="crontal:rfq:9", user_id="7")):
         result = await tools["crontal_api_get"].handler(ctx, {"path": "/api/v1/rfq"})
         assert not result.is_error and result.content["status"] == 200
+        expected = "r2" if ctx.thread_key.startswith("email:") else None
+        assert fake.requests[-1].headers.get("x-crontal-mail-run") == expected
     assert fake.minted == 1
     assert fake.mints[0].headers["x-crontal-user"] == str(AI_USER)
     assert "x-crontal-on-behalf-of" not in fake.mints[0].headers
