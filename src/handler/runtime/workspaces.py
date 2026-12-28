@@ -228,6 +228,22 @@ class WorkspaceSync:
             if self.file_store is not None:
                 self.mark_dirty(thread_slug)
 
+    async def copy_input(self, source: str, target: str, relative: str) -> None:
+        """Seed an isolated action with one intake file, never the source session."""
+        prefix, root, _ = self._locations(source)[0]
+        path = Path(relative)
+        if path.is_absolute() or ".." in path.parts:
+            raise ValueError("Invalid input file path")
+        if self.file_store is not None:
+            data = await self.file_store.get(prefix + relative)
+        else:
+            local = (root / path).resolve()
+            if not local.is_relative_to(root.resolve()):
+                raise ValueError("Invalid input file path")
+            data = await asyncio.to_thread(local.read_bytes)
+        if data is not None:
+            await self.put_file(target, relative, data)
+
     async def restore(self, thread_slug: str) -> None:
         if self.file_store is None:
             return

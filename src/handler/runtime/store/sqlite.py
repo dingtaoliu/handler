@@ -14,6 +14,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, TypeVar
 
+from ..event_rules import MATCH, plan, selector
 from .base import WorkSignal, WorkState
 from .usage import SQLiteUsage
 from .due_work import DueWriter
@@ -224,40 +225,48 @@ class SQLiteCore(DueWriter, SQLiteUsage):
         return await self._call(write)
 
     async def put(self, event: Event, thread: ThreadSpec | None) -> bool:
-        def write(db: sqlite3.Connection) -> bool:
-            with _transaction(db):
-                values = _values(event)
-                values["thread_key"] = thread.key if thread else event.thread_key
-                values["status"] = (
-                    EventStatus.ROUTED.value if thread else EventStatus.IGNORED.value
+        def insert(db, event, thread):
+            values = _values(event)
+            values["thread_key"] = thread.key if thread else event.thread_key
+            values["status"] = (
+                EventStatus.ROUTED.value if thread else EventStatus.IGNORED.value
+            )
+            columns = ", ".join(values)
+            placeholders = ", ".join(f":{name}" for name in values)
+            inserted = db.execute(
+                f"INSERT INTO events ({columns}) VALUES ({placeholders}) "
+                "ON CONFLICT(idempotency_key) DO NOTHING", values,
+            ).rowcount
+            if not inserted:
+                return False
+            if thread is not None:
+                now = _timestamp(self._clock())
+                db.execute(
+                    "INSERT INTO threads "
+                    "(key, type, lane, owner_user_id, harness, model, priority, "
+                    "created_at, pending_since) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET "
+                    "pending_since = COALESCE(threads.pending_since, excluded.pending_since)",
+                    (thread.key, thread.type.value, thread.lane.value,
+                     thread.owner_user_id, thread.harness, thread.model,
+                     thread.priority, now, now),
                 )
-                columns = ", ".join(values)
-                placeholders = ", ".join(f":{name}" for name in values)
-                inserted = db.execute(
-                    f"INSERT INTO events ({columns}) VALUES ({placeholders}) "
-                    "ON CONFLICT(idempotency_key) DO NOTHING", values,
-                ).rowcount
-                if not inserted:
-                    return False
-                if thread is not None:
-                    now = _timestamp(self._clock())
-                    db.execute(
-                        "INSERT INTO threads "
-                        "(key, type, lane, owner_user_id, harness, model, priority, "
-                        "created_at, pending_since) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
-                        "ON CONFLICT(key) DO UPDATE SET "
-                        "pending_since = COALESCE(threads.pending_since, excluded.pending_since)",
-                        (thread.key, thread.type.value, thread.lane.value,
-                         thread.owner_user_id, thread.harness, thread.model,
-                         thread.priority, now, now),
-                    )
-                return True
+            return True
+        def write(db):
+            with _transaction(db):
+                scope = selector(event, thread)
+                rows = db.execute(MATCH, (*scope, *scope[:2])).fetchall() if scope else []
+                original, launches = plan(event, thread, rows)
+                if not insert(db, *original):
+                    return []
+                return [original] + [pair for pair in launches if insert(db, *pair)]
 
         inserted = await self._call(write)
         if inserted:
             self._wake.set()
-            announce_routed(self, event, thread)
-        return inserted
+            for pair in inserted:
+                announce_routed(self, *pair)
+        return bool(inserted)
 
     async def claim(
         self, owner: str, lane: Lane, limit: int, lease_seconds: float

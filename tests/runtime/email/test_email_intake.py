@@ -699,3 +699,59 @@ async def test_thread_key_is_bound_to_the_sender(tmp_path):
         assert follow["thread_key"] == hijack["thread_key"]
         (event, *_) = await h.store.pending_events(hijack["thread_key"])
         assert event.payload["sender_trust"] == "external"
+
+
+async def test_managed_email_automation_isolated_and_idempotent(tmp_path):
+    from handler.runtime.auth import Authenticator
+    from handler.runtime.web.event_rules import event_rules_router
+
+    async with Harness(tmp_path) as h:
+        api = FastAPI()
+        api.include_router(event_rules_router(h.store, Authenticator(h.store, admin_key="test")))
+        client = TestClient(api, headers={"Authorization": "Bearer test", "X-Handler-User": "17"})
+        url = "/api/event-rules"
+        prompts = {"Summarize this request", "Extract the quantities"}
+        rules = {}
+        for prompt in prompts:
+            response = client.post(url, json={
+                "source": "email", "kind": "email.received", "enabled": True,
+                "action": {"type": "session", "prompt": prompt}})
+            assert response.status_code == 201, response.text
+            rules[response.json()["id"]] = prompt
+        assert client.put(url + "/managed-email/email", json={"enabled": True}).is_success
+
+        sessions = {}
+
+        async def fake_launcher():
+            for lease in await h.store.claim("fake", Lane.BACKGROUND, 10, 60):
+                (event,) = await h.store.pending_events(lease.thread_key)
+                assert lease.thread_key not in sessions
+                sessions[lease.thread_key] = event
+                assert await h.store.complete(lease, "fake-run", [event.id])
+
+        first = h.post(ATTACHED)
+        assert first.status_code == 202
+        await fake_launcher()
+        assert len(sessions) == 2
+        assert await h.store.get_thread(first.json()["thread_key"]) is None
+        assert {e.payload["_action"]["rule_id"] for e in sessions.values()} == rules.keys()
+        assert len({e.payload["_action"]["event_id"] for e in sessions.values()}) == 1
+        for event in sessions.values():
+            instructions = await build_instructions(
+                h.settings, MemoryTools(h.store), speaker=None, thread_type=ThreadType.EMAIL,
+                thread_key=event.thread_key, events=[event])
+            assert DEFAULT_EMAIL_INSTRUCTIONS not in instructions
+            action = event.payload["_action"]
+            turn = render_turn([event])
+            assert turn.startswith(rules[action["rule_id"]] + "\n")
+            assert event.payload["subject"] in turn
+            assert not any(other in turn for other in prompts - {action["prompt"]})
+        assert h.post(ATTACHED).json()["duplicate"]
+        await fake_launcher()
+        assert len(sessions) == 2
+
+        for rule_id in rules:
+            assert client.patch(f"{url}/{rule_id}", json={"enabled": False}).is_success
+        assert h.post(INLINE).status_code == 202
+        await fake_launcher()
+        assert len(sessions) == 2

@@ -32,6 +32,7 @@ from ..tenancy.limits import (
 from .postgres_hub import (
     CONTROL_SCHEMA, SCHEMA_LOCK, SHARED_CHANNEL, PostgresHub,
 )
+from ..event_rules import MATCH, plan, selector
 from .base import WorkSignal, WorkState
 from .usage import PostgresUsage
 from .due_work import LOCAL_PG_DDL, DueWriter
@@ -559,18 +560,33 @@ class PostgresCore(DueWriter, PostgresUsage):
 
     async def put(self, event: Event, thread: ThreadSpec | None) -> bool | OverLimit:
         released: list[tuple[Event, ThreadSpec]] = []
+        routed = []
         async with self._conn() as conn:
-            stored = await _put_event(conn, event, thread, self._clock(), self._plan_limits(),
-                                      released, self._due_table)
-            routed = bool(stored) and not isinstance(stored, OverLimit)
+            scope = selector(event, thread)
+            rows = []
+            if scope:
+                cursor = await conn.execute(MATCH.replace("?", "%s"), (*scope, *scope[:2]))
+                rows = await cursor.fetchall()
+            original, launches = plan(event, thread, rows)
+            now, limits = self._clock(), self._plan_limits()
+            stored = await _put_event(conn, *original, now, limits, released, self._due_table)
+            if stored and not isinstance(stored, OverLimit):
+                routed.append(original)
+                for pair in launches:
+                    result = await _put_event(conn, *pair, now, limits, released, self._due_table)
+                    if isinstance(result, OverLimit):
+                        if original[1] is None:
+                            stored = result
+                    elif result:
+                        routed.append(pair)
             if routed or released:
                 await self._notify(conn)
         self._announce_released(released)
-        if not routed:
-            return stored
-        self._wake.set()
-        announce_routed(self, event, thread)
-        return True
+        if routed:
+            self._wake.set()
+            for pair in routed:
+                announce_routed(self, *pair)
+        return stored
 
     def _announce_released(self, released: list[tuple[Event, ThreadSpec]]) -> None:
         """Show inputs released from hold as queued, now that they are committed."""
