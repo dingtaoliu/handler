@@ -158,3 +158,59 @@ async def test_poll_marks_nothing_read_and_never_writes_flags(env):
     mailbox = await env.add_mailbox()
     await env.service.poll(mailbox)
     assert env.server.folders["INBOX"].messages[1][2] == ""  # flags untouched
+
+
+def _reader_fails_on(monkeypatch, marker: bytes, *, headers_too: bool):
+    """Make the reader fail (as when it goes over its memory limit) for one message."""
+    from handler.runtime import documents
+    from handler.runtime.integrations.mailbox import service as service_module
+
+    real = documents.capped_parse
+
+    async def capped_parse(source, function, data, *args, **kwargs):
+        if marker in data and (headers_too or not kwargs.get("headers_only")):
+            raise documents.ReaderFailed(
+                "x.eml is too large to read: the reader used more than 220 MB of memory "
+                "and was stopped", "memory")
+        return await real(source, function, data, *args, **kwargs)
+
+    monkeypatch.setattr(service_module.documents, "capped_parse", capped_parse)
+
+
+async def _poll_three_with_bad_middle(env, monkeypatch, *, headers_too: bool):
+    from handler.runtime.integrations.mailbox.poller import MailboxPoller
+
+    _reader_fails_on(monkeypatch, b"POISON-PART", headers_too=headers_too)
+    mailbox = await env.add_mailbox()
+    await env.service.poll(mailbox)  # empty folder: everything after this is live mail
+    env.server.deliver(make_mail(subject="first"))
+    bad = env.server.deliver(make_mail(subject="huge scan", body="POISON-PART", attachments=[
+        ("scan.pdf", b"%PDF-1.4 " * 200, "application/pdf")]))
+    third = env.server.deliver(make_mail(subject="third"))
+    await MailboxPoller(env.service, env.mail_store).poll_due(mailbox.id)
+    state = await env.mail_store.get_folder(mailbox.id, "INBOX")
+    stored = await env.mail_store.get_mailbox(mailbox.id)
+    assert state["last_uid"] == third and bad < third
+    assert stored.status == "active" and stored.last_error is None
+    assert stored.last_sync_at is not None
+    return mailbox
+
+
+async def test_unreadable_message_is_stored_headers_only_and_sync_continues(env, monkeypatch):
+    mailbox = await _poll_three_with_bad_middle(env, monkeypatch, headers_too=False)
+    subjects = {r["subject"] for r in await env.mail_store.search([mailbox.id])}
+    assert subjects == {"first", "huge scan", "third"}
+    (huge,) = await env.mail_store.search([mailbox.id], subject="huge scan")
+    row = await env.mail_store.get_message(huge["id"])
+    assert row["attachments"] == [] and row["size"] > 1000
+    assert row["body_text"].startswith("[Message too large to read (")
+    assert row["from_addr"] and row["date"]
+    payloads = [json.loads(e["payload"]) for e in await env.events()]
+    flagged = next(p for p in payloads if p["subject"] == "huge scan")
+    assert flagged["unreadable"] and flagged["headers_only"]
+
+
+async def test_message_unreadable_even_headers_only_is_skipped(env, monkeypatch):
+    mailbox = await _poll_three_with_bad_middle(env, monkeypatch, headers_too=True)
+    subjects = {r["subject"] for r in await env.mail_store.search([mailbox.id])}
+    assert subjects == {"first", "third"}

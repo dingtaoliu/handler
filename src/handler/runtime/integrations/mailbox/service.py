@@ -92,6 +92,14 @@ def conversation_id_for(mailbox_id: str, root: str) -> str:
     return "c" + hashlib.sha256(f"{mailbox_id}\0{root}".encode()).hexdigest()[:20]
 
 
+def unreadable_note(size: int) -> str:
+    """The stored body of a message the reader could not parse (see `ingest`)."""
+    return (f"[Message too large to read ({size / (1024 * 1024):.1f} MB): Handler stopped "
+            "while reading its body and attachments, so only its headers (sender, "
+            "recipients, subject, date) were stored. Open it in the mail client to see "
+            "the body and attachments.]")
+
+
 def _addr_list(addresses) -> list[dict]:
     return [a.as_dict() for a in addresses]
 
@@ -102,6 +110,7 @@ class PollResult:
     new: int = 0
     woke: int = 0
     duplicates: int = 0
+    skipped: int = 0  # messages that could not be read at all (logged, cursor advanced)
     folders: dict[str, dict] = field(default_factory=dict)
 
 
@@ -307,11 +316,20 @@ class MailboxService:
                 session.fetch_header if too_big else session.fetch_message, meta.uid)
             result.fetched += 1
             if raw:
-                outcome = await self.ingest(
-                    mailbox, raw, folder=folder, uidvalidity=status.uidvalidity, uid=meta.uid,
-                    internaldate=meta.internaldate, wake=wake, headers_only=too_big,
-                    size=meta.size)
-                if outcome == "duplicate":
+                try:
+                    outcome = await self.ingest(
+                        mailbox, raw, folder=folder, uidvalidity=status.uidvalidity,
+                        uid=meta.uid, internaldate=meta.internaldate, wake=wake,
+                        headers_only=too_big, size=meta.size)
+                except documents.ReadError as exc:
+                    # Not even its headers could be read: skip it, never stall the folder.
+                    logger.error("mail message could not be read; skipped", extra={
+                        "mailbox": mailbox.id, "folder": folder, "uid": meta.uid,
+                        "size": meta.size, "error": str(exc)})
+                    outcome = "skipped"
+                if outcome == "skipped":
+                    result.skipped += 1
+                elif outcome == "duplicate":
                     result.duplicates += 1
                 else:
                     result.new += 1
@@ -368,9 +386,27 @@ class MailboxService:
     async def ingest(self, mailbox: Mailbox, raw: bytes, *, folder: str, uidvalidity: int | None,
                      uid: int | None, internaldate: datetime | None = None, wake: bool,
                      headers_only: bool = False, size: int | None = None) -> str:
-        """Store one message. Returns "duplicate", "stored" or "woke"."""
-        parsed = await documents.capped_parse("mailbox_ingest", parse_message_file, raw,
-                                              headers_only=headers_only)
+        """Store one message. Returns "duplicate", "stored" or "woke".
+
+        A message the reader cannot parse whole (it ran out of memory or time) is
+        stored from its headers instead, with a note in place of the body. If even
+        the headers cannot be read, `documents.ReadError` is raised.
+        """
+        unreadable = False
+        try:
+            parsed = await documents.capped_parse("mailbox_ingest", parse_message_file, raw,
+                                                  headers_only=headers_only)
+        except documents.ReadError as exc:
+            if headers_only:
+                raise
+            logger.warning("mail message too large to read; storing its headers only",
+                           extra={"mailbox": mailbox.id, "folder": folder, "uid": uid,
+                                  "size": size if size is not None else len(raw),
+                                  "error": str(exc)})
+            parsed = await documents.capped_parse("mailbox_ingest", parse_message_file, raw,
+                                                  headers_only=True)
+            headers_only = unreadable = True
+            parsed.body_text = unreadable_note(size if size is not None else len(raw))
         existing = await self.mail.find_message(mailbox.id, parsed.message_id)
         if existing is not None:
             if uid is not None and (existing.get("folder") in (None, folder)) and (
@@ -432,7 +468,8 @@ class MailboxService:
             "folder": folder, "body_text": parsed.body_text[:MAX_EVENT_BODY_CHARS],
             "body_truncated": len(parsed.body_text) > MAX_EVENT_BODY_CHARS
             or parsed.body_truncated,
-            "headers_only": headers_only, "attachments": attachments,
+            "headers_only": headers_only, "unreadable": unreadable,
+            "attachments": attachments,
             "workspace_dir": saved_dir, "notify_user_ids": mailbox.notify_targets,
         }
         event = Event(type=EVENT_TYPE, source="mailbox", payload=payload,

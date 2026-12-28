@@ -83,7 +83,10 @@ def render_mail_event(payload: dict[str, Any], source: str = "mailbox") -> str:
             lines.append(f"- [{item.get('index')}] {item.get('filename')} "
                          f"({item.get('content_type')}, {_size(int(item.get('size') or 0))}"
                          f"{inline}): {where}")
-    if payload.get("headers_only"):
+    if payload.get("unreadable"):
+        lines.append("This message is too large to read; only its headers were stored. Its "
+                     "body and attachments are not available to Handler.")
+    elif payload.get("headers_only"):
         lines.append("This message is too large to download whole; only its headers were "
                      "read. Use mail_get_attachment to fetch parts.")
     lines.append("")

@@ -121,7 +121,8 @@ class MailboxPoller:
         if result.fetched:
             logger.info("mailbox synced", extra={
                 "mailbox": mailbox.id, "fetched": result.fetched, "new": result.new,
-                "woke": result.woke, "seconds": round(self.clock() - started, 1)})
+                "woke": result.woke, "skipped": result.skipped,
+                "seconds": round(self.clock() - started, 1)})
         return delay
 
     async def _failed(self, mailbox, status: str, error: str) -> float:
