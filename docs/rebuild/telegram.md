@@ -159,9 +159,10 @@ senders. Neither endpoint ever returns or accepts the token.
   A question notice (`Question: …`) for someone who may answer it is sent as the
   question with its buttons instead of as plain text. Approvals raise no
   notification, so approvals on web chats and automations stay in the web app.
-- **Formatting.** The agent's Markdown is converted to Telegram HTML (bold, italics,
-  code, code blocks, links, headings as bold, bullets, tables as preformatted text).
-  If Telegram refuses the formatting, that part is sent as plain text. Long text is
+- **Formatting.** The agent's Markdown is converted to Telegram HTML with bold,
+  italics, code, links, headings, and bullets. Table cells are separated by dots
+  so long rows can wrap on mobile. If Telegram refuses the formatting, the bot
+  sends readable text with the link destinations preserved. Long text is
   split at line breaks to fit Telegram's 4,096 characters, and a code block cut in
   two is closed and reopened.
 - **Delivery.** Delivery uses the outbox's retries and backoff. The parts of a

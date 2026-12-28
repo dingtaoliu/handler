@@ -527,7 +527,10 @@ class TelegramService:
                     raise
                 logger.info("telegram formatting refused; sending plain text",
                             extra={"tenant": self.tenant, "error": exc.description[:200]})
-                await api.send_message(chat_id, source)
+                plain = fmt.plain_text(html)
+                if not plain.strip() or fmt.utf16_len(plain) > fmt.MAX_MESSAGE:
+                    plain = source
+                await api.send_message(chat_id, plain)
             if delivery_key:
                 await self.store.mark_sent(delivery_key, part)
             sent += 1
