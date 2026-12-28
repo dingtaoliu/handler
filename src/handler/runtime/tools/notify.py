@@ -31,9 +31,16 @@ class NotifyTools:
 
     def tools(self) -> list[ToolSpec]:
         return [ToolSpec(
-            "notify", "notify.send", Risk.WRITE_INTERNAL, "Notify users about something worth their attention",
+            "notify", "notify.send", Risk.WRITE_INTERNAL,
+            "Send a brief preview of an update worth the user's attention. Keep the full context "
+            "needed to act in this conversation. Never invent links.",
             {"type": "object", "properties": {
-                "message": {"type": "string"},
+                "message": {"type": "string", "description": (
+                    "In the user's language, write a short, plain headline naming the subject "
+                    "and what changed. Add at most one brief sentence for any action needed. "
+                    "Omit repeated context, raw payloads and long lists. "
+                    "Example: New quote for RFQ 1042. Review the updated delivery date."
+                )},
                 "to": {"type": "array", "items": {"type": "string"},
                        "description": "User ids to notify, or [\"all\"] for every user."},
             }, "required": ["message", "to"], "additionalProperties": False}, self._notify,
