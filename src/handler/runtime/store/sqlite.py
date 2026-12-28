@@ -546,6 +546,16 @@ class SQLiteCore(DueWriter, SQLiteUsage):
         rows = await self._list(Thread, "SELECT * FROM threads WHERE key = ?", (key,))
         return rows[0] if rows else None
 
+    async def get_threads(self, keys: Sequence[str]) -> list[Thread]:
+        keys = list(dict.fromkeys(keys))
+        rows: list[Thread] = []
+        for start in range(0, len(keys), 500):
+            batch = keys[start:start + 500]
+            rows.extend(await self._list(
+                Thread, f"SELECT * FROM threads WHERE key IN ({','.join('?' for _ in batch)})",
+                tuple(batch)))
+        return rows
+
     async def list_threads(
         self, owner_user_id: str | None = None, limit: int = 100,
         types: Sequence[str] | None = None, exclude_types: Sequence[str] | None = None,
@@ -690,6 +700,12 @@ class SQLiteCore(DueWriter, SQLiteUsage):
         return await self._list(
             Run, "SELECT * FROM runs WHERE thread_key = ? "
             "ORDER BY started_at DESC, rowid DESC LIMIT ?", (thread_key, limit),
+        )
+
+    async def list_runs_since(self, since: datetime, limit: int = 100000) -> list[Run]:
+        return await self._list(
+            Run, "SELECT * FROM runs WHERE started_at >= ? ORDER BY started_at, id LIMIT ?",
+            (_timestamp(since), limit),
         )
 
     async def add_messages(self, lease: Lease, messages: list[Message]) -> bool:

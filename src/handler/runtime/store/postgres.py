@@ -920,6 +920,14 @@ class PostgresCore(DueWriter, PostgresUsage):
         )
         return rows[0] if rows else None
 
+    async def get_threads(self, keys: Sequence[str]) -> list[Thread]:
+        if not keys:
+            return []
+        return await self._list(
+            Thread, f"SELECT {_columns(Thread)} FROM threads WHERE key = ANY(%s)",
+            (list(dict.fromkeys(keys)),),
+        )
+
     async def list_threads(
         self, owner_user_id: str | None = None, limit: int = 100,
         types: Sequence[str] | None = None, exclude_types: Sequence[str] | None = None,
@@ -1064,6 +1072,12 @@ class PostgresCore(DueWriter, PostgresUsage):
         return await self._list(
             Run, f"SELECT {_columns(Run)} FROM runs WHERE thread_key = %s "
             "ORDER BY started_at DESC, seq DESC LIMIT %s", (thread_key, limit),
+        )
+
+    async def list_runs_since(self, since: datetime, limit: int = 100000) -> list[Run]:
+        return await self._list(
+            Run, f"SELECT {_columns(Run)} FROM runs WHERE started_at >= %s "
+            "ORDER BY started_at, id LIMIT %s", (since, limit),
         )
 
     # --- messages ---------------------------------------------------------

@@ -36,8 +36,6 @@ from ..uploads import (
     UploadTooLarge,
 )
 
-THREAD_SCAN_LIMIT = 10000
-RUN_SCAN_LIMIT = 5000
 LOG_LEVELS = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "WARN": 30, "ERROR": 40, "CRITICAL": 50}
 LOG_TAIL_MAX_LINES = 5000
 
@@ -350,13 +348,10 @@ def admin_router(
         if not 1 <= days <= 3650:
             raise HTTPException(422, "days must be between 1 and 3650")
         since = scheduler.clock() - timedelta(days=days)
-        threads = [t for t in await store.list_threads(limit=THREAD_SCAN_LIMIT)
-                   if can_see_thread(principal, t.key)]
-        runs: list[Run] = []
-        for thread in threads:
-            for run in await store.list_runs(thread.key, limit=RUN_SCAN_LIMIT):
-                if run.started_at >= since:
-                    runs.append(run)
+        # Constant number of queries: the window's runs, then only the threads they touch.
+        runs = [r for r in await store.list_runs_since(since)
+                if can_see_thread(principal, r.thread_key)]
+        threads = await store.get_threads(list({r.thread_key for r in runs}))
         llm_steps = await store.list_llm_steps([r.id for r in runs])
         return aggregate_usage(runs, {t.key: str(t.type) for t in threads}, days, llm_steps)
 

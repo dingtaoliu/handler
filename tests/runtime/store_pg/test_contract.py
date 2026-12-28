@@ -267,6 +267,12 @@ async def test_run_round_trip_and_listing(store, clock, running):
     child.status = RunStatus.RUNNING
     assert await store.list_runs(run.thread_key) == [child, finished]
     assert await store.list_runs(run.thread_key, limit=1) == [child]
+    assert await store.list_runs_since(run.started_at) == [finished, child]
+    assert await store.list_runs_since(child.started_at) == [child]
+    assert await store.list_runs_since(run.started_at, limit=1) == [finished]
+    assert [t.key for t in await store.get_threads([run.thread_key, run.thread_key, "nope"])] \
+        == [run.thread_key]
+    assert await store.get_threads([]) == []
     assert not await store.create_run(lease, replace(run, id="o", thread_key="other"))
 
 

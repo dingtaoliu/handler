@@ -184,6 +184,32 @@ async def test_usage_aggregation_and_visibility(client, world):
     assert (await client.get("/api/usage?days=0", headers=world.h("root"))).status_code == 422
 
 
+async def test_usage_store_calls_do_not_grow_with_threads(client, world, monkeypatch):
+    s = world.store
+    await add_run(s, "chat:alice:a", "alice", "a1", TokenUsage(input_tokens=5), 0.1)
+    await add_run(s, "gmail:box", None, "g1", TokenUsage(input_tokens=7), 0.2)
+    await add_run(s, "chat:alice:a", "alice", "a0", TokenUsage(input_tokens=99), 9.0, age_days=45)
+    for i in range(40):  # many threads without runs
+        await s.put(Event("chat.message", "t", {}, f"idle-{i}", thread_key=f"chat:bob:idle{i}",
+                          user_id="bob"),
+                    ThreadSpec(f"chat:bob:idle{i}", ThreadType.CHAT, Lane.INTERACTIVE,
+                               owner_user_id="bob", harness="codex"))
+    calls: list[str] = []
+    for name in ("list_threads", "list_runs", "list_runs_since", "get_threads", "get_thread",
+                 "list_llm_steps"):
+        original = getattr(s, name)
+
+        def counted(*args, _name=name, _original=original, **kwargs):
+            calls.append(_name)
+            return _original(*args, **kwargs)
+        monkeypatch.setattr(s, name, counted)
+    result = (await client.get("/api/usage?days=30", headers=world.h("alice"))).json()
+    assert sorted(calls) == ["get_threads", "list_llm_steps", "list_runs_since"]
+    assert result["totals"]["runs"] == 2 and result["totals"]["input_tokens"] == 12
+    assert {t["thread_key"]: t["type"] for t in result["by_thread"]} == {
+        "chat:alice:a": "chat", "gmail:box": "gmail"}
+
+
 # ---- tools / connections -----------------------------------------------------
 
 
