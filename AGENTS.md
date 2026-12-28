@@ -50,12 +50,8 @@ Use an authenticated GitHub connection to read and update the project. With GitH
 ### Merge into main
 
 - Work merges into `main` once its checks pass. An issue labelled `manual-test` merges only after the owner has verified it locally (see "Test locally" below).
-- Orchestrated issues are merged by the orchestrator, never by the agent. It:
-  1. rebases the branch onto `origin/main`;
-  2. reruns the repo's checks and the single-Alembic-head check;
-  3. squashes the branch into one commit;
-  4. pushes to `main` without force;
-  5. sets the item to **Done** and closes the issue.
+- An orchestrated task agent merges and pushes using the exact `agent-merge` command in its current run brief. This is the only authorized path to publish an automated change to `main`. Never push `main` directly, force it, or reuse an old run ID. Older runs without this command must hand off as instructed and wait for a new merge turn.
+- The command holds the orchestrator’s exclusive repository lock through rebase, scoped checks, migration validation and a non-force squash push. It rechecks the active run and manual approval before publication. After exit, the orchestrator reconciles the recorded outcome, updates the issue and cleans up. Repair conflicts on the task branch outside the lock.
 - A chat session merges when the owner asks it to, and follows the same steps: rebase onto a fresh `origin/main`, run all checks, confirm a single Alembic head, push to `main` without force.
 - **Merging never deploys.** Deploys are a separate step (see "Integrate and deploy").
 
@@ -80,12 +76,13 @@ Feature chats and orchestrator agents hand off through issue comments.
 
 ### Agent orchestrator
 
-The orchestrator (`ops/orchestrator/` in hephaestus; see its README) runs every 15 minutes on the owner's laptop and works the **Ready** column in board order.
+The orchestrator (`ops/orchestrator/` in hephaestus; see its README) wakes on agent exits and merge outcomes, runs a 15-minute recovery pass and works the **Ready** column in board order.
 
 - **Claiming.** It sets the item to **In Progress**, assigns it and posts a claim comment with a hidden `crontal-orchestrator` marker. It then starts a headless Claude Code or Codex agent in that issue's own worktree. It only manages items that carry its marker, and never picks up Todo items.
 - **Labels and dependencies.** `agent:claude` / `agent:codex` pick the pool, and `model:<id>` picks the model. A line `Depends on #N` in the issue holds it until #N is Done.
-- **Agent outcomes.** An agent finishes in one of three ways:
-  - **ready to merge:** checks are green and the handoff comment is posted;
+- **Agent outcomes.** The scheduler handles these outcomes.
+  - **ready to merge** records the handoff. Only a confirmed push completes the task.
+  - **retry** resumes recoverable work within the retry budget. A fresh session may repair a failed merge in the same worktree if the original session is unavailable or the repair fails.
   - **needs input:** it posted a question and the issue gets the `agent:needs-input` label. The same session resumes after the owner replies in a comment;
   - **blocked:** the issue gets the `agent:blocked` label. Move the item back to Ready to retry.
 - **Usage limits.** When a provider hits its usage limit, the orchestrator pauses that provider until the reset time and resumes the same session afterwards.
