@@ -17,6 +17,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from ...types import ThreadType
+
 from ..base import (
     Integration,
     IntegrationConfig,
@@ -37,6 +39,14 @@ class CrontalIntegration(Integration):
         self.crontal_url = (env.get("CRONTAL_URL") or "").strip() or None
         self.agent_token = env.get("CRONTAL_AGENT_TOKEN") or None
         self.webhook_secret = env.get("HANDLER_WEBHOOK_SECRET") or None
+        if self.crontal_url and self.agent_token:
+            from ...instructions import register_guidance
+            from ...run import register_event_renderer
+            from ..mailbox.events import EVENT_TYPE, render_mail_event
+            from .email import MAIL_GUIDANCE
+
+            register_guidance(ThreadType.CRONTAL_MAIL.value, MAIL_GUIDANCE)
+            register_event_renderer(EVENT_TYPE, render_mail_event)
 
     def settings_defaults(self) -> dict[str, dict]:
         from .memory_kinds import CRONTAL_MEMORY_DEFAULTS
@@ -44,18 +54,34 @@ class CrontalIntegration(Integration):
         return {"memory": CRONTAL_MEMORY_DEFAULTS}
 
     def thread_types(self) -> list[ThreadTypeSpec]:
-        return [ThreadTypeSpec(name="crontal", lane="background", visibility="shared",
-                               acts_as="instance", label="Crontal")]
+        return [
+            ThreadTypeSpec(name="crontal", lane="background", visibility="shared",
+                           acts_as="instance", label="Crontal"),
+            ThreadTypeSpec(name=ThreadType.CRONTAL_MAIL.value, lane="background",
+                           visibility="owner", acts_as="owner", label="Crontal email"),
+        ]
 
     def routers(self, tenant) -> list[Any]:
+        from functools import partial
+
+        from ...gateway.crontal_api import crontal_base_url
         from ...web.ingest import crontal_ingest_router_for
+        from .email import fetch_email
 
         def binding():
             ctx = tenant.context()
             return (ctx.store, tenant.integration().webhook_secret,
                     ctx.settings.harness_source("crontal"))
 
-        return [crontal_ingest_router_for(binding)]
+        def email_binding():
+            integration = tenant.integration()
+            if not (integration.crontal_url and integration.agent_token):
+                return None
+            fetch = partial(fetch_email, crontal_base_url(integration.crontal_url),
+                            integration.agent_token)
+            return fetch, tenant.context().settings.harness_source(ThreadType.CRONTAL_MAIL.value)
+
+        return [crontal_ingest_router_for(binding, email_binding)]
 
     def serves_routes(self, ctx: IntegrationContext) -> bool:
         return bool(self.webhook_secret)

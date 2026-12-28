@@ -1,5 +1,40 @@
 # Handoff: handler rebuild
 
+## 2026-12-06 shared Telegram notification delivery
+
+- Handler **v75** at `d5bc5c3`, image `1a341c1e3463` (2,152,041,767 bytes),
+  stops forwarding Crontal notifications to @CrontalBot. The sink also skips
+  notification deliveries queued before the release. Replies and approval or
+  question prompts from Telegram conversations go through the usual path.
+- No config or schema changes. Rollback is **v74**. The Handler runtime suite
+  passed with 1,858 tests and five skips. The signed webhook, paid main
+  workspace connection status, and root, main, bss, and yeup health checks passed.
+
+## 2026-12-06 shared Crontal Telegram bot MVP
+
+- Handler **v74** runs `feat/telegram-shared-bot` at `2c419b3` with image
+  `dbfd4d508e00` (2,152,041,552 bytes). v73 released the image, and v74 set the
+  shared bot's host config. Crontal **v139** runs `feat/telegram-connect` at
+  `6f0781c` with image `c6386048d65b` (746,857,821 bytes).
+- Shared Postgres backup **b056** completed before release. Crontal's Alembic
+  revision and the new image's head were both `b3rfqlink20261123`. Handler
+  creates the Telegram link tables at startup. The rollback releases are
+  Handler **v72** and Crontal **v138**.
+- Telegram registered @CrontalBot's webhook on the Handler host with zero
+  pending updates. Handler accepted an empty update with the webhook secret
+  and rejected it without the secret. Root, main, bss, and yeup health returned
+  200. The paid main workspace reports Telegram available, and its admin key
+  was denied access to bss. Crontal serves the Telegram settings bundle, its
+  health endpoint returned 200, and the proxy requires sign-in.
+- The Handler runtime suite had 1,856 passes, five skips, and one failure in
+  the tenant wake-up timing test. That test also failed intermittently on
+  `ca28713` and passed four consecutive isolated runs on the release candidate.
+  Crontal had 142 backend passes, one skip, seven Telegram UI passes, and a
+  successful frontend build and translation check.
+- The owner is testing with the current bot token and will rotate it once the
+  test is done. Use [the Telegram setup instructions](telegram.md#setup-owner-once)
+  for webhook registration and follow-up verification.
+
 ## 2026-12-02 Telegram approvals and questions (branch `feat/telegram-approvals`, not deployed)
 
 - **Branch `feat/telegram-approvals`** (from `main` `580add2`). See telegram.md,

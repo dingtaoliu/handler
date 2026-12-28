@@ -8,8 +8,18 @@ work as they do there. Replies, and the user's notifications, go back to Telegra
 Inbound uses the Bot API's long polling (`getUpdates`), so no public URL or webhook
 is needed: it works on the personal instance, which is reachable only over Tailscale.
 
+There are two modes:
+
+- **A bot per instance** (this section through "Limits and not done yet"): the
+  instance's own token, long polling, an admin-managed mapping. Used by the personal
+  instance (macbook-server).
+- **The shared Crontal bot** ([below](#shared-bot-crontal)): one Crontal-owned bot for
+  every tenant on the registry host (crontal-agent), a webhook, and self-service
+  linking per user from Crontal. Paid plans only.
+
 Code: `src/handler/runtime/integrations/telegram/`. Tests:
-`tests/runtime/integrations/telegram/` and `tests/runtime/store_pg/test_telegram_store.py`.
+`tests/runtime/integrations/telegram/`, `tests/runtime/store_pg/test_telegram_store.py`
+and `tests/runtime/store_pg/test_telegram_shared.py`.
 
 ## Setup
 
@@ -149,9 +159,10 @@ senders. Neither endpoint ever returns or accepts the token.
   A question notice (`Question: …`) for someone who may answer it is sent as the
   question with its buttons instead of as plain text. Approvals raise no
   notification, so approvals on web chats and automations stay in the web app.
-- **Formatting.** The agent's Markdown is converted to Telegram HTML (bold, italics,
-  code, code blocks, links, headings as bold, bullets, tables as preformatted text).
-  If Telegram refuses the formatting, that part is sent as plain text. Long text is
+- **Formatting.** The agent's Markdown is converted to Telegram HTML with bold,
+  italics, code, links, headings, and bullets. Table cells are separated by dots
+  so long rows can wrap on mobile. If Telegram refuses the formatting, the bot
+  sends readable text with the link destinations preserved. Long text is
   split at line breaks to fit Telegram's 4,096 characters, and a code block cut in
   two is closed and reopened.
 - **Delivery.** Delivery uses the outbox's retries and backoff. The parts of a
@@ -190,3 +201,190 @@ senders. Neither endpoint ever returns or accepts the token.
 - A run that ends between its commit and the `run.finished` emit (a crash in that
   instant) loses its Telegram reply. The reply is still in the web app.
 - There's no Settings UI for the integration yet: use the API.
+
+## Shared bot (Crontal)
+
+One Telegram bot owned by Crontal serves every tenant on the registry host. Each
+Crontal user links their own Telegram account from Crontal; their messages then go to
+their own tenant as that user. Conversations are per user, as in web chat. Telegram is
+a paid feature.
+
+Code: `shared.py` (webhook, linking, routing), `links.py` (the link table),
+`connections_api.py` (the user API), `webhook.py` (webhook registration). The tenant
+side is the same `TelegramService` and sink as a per-instance bot, built in
+`server.py` `_build_tenant_context` with the shared token.
+
+### Setup (owner, once)
+
+1. **Create the bot.** In Telegram, open @BotFather and send `/newbot`. Name it (for
+   example "Crontal") and pick a username ending in `bot` (for example
+   `crontal_ai_bot`). Copy the token BotFather replies with. Optional:
+   `/setdescription`, `/setuserpic`, and `/setprivacy` → Enable (the default; groups are
+   ignored anyway). The bot's commands (`/new`, `/disconnect`) are set by step 3.
+2. **Set the host's config vars** on crontal-agent (host-level only; never in a
+   tenant's config or secrets):
+
+   | Variable | Value |
+   |---|---|
+   | `HANDLER_TELEGRAM_SHARED_BOT_TOKEN` | the BotFather token |
+   | `HANDLER_TELEGRAM_SHARED_WEBHOOK_SECRET` | 16-256 random characters of `A-Z a-z 0-9 _ -`, e.g. `python -c "import secrets; print(secrets.token_urlsafe(32))"` |
+   | `HANDLER_TELEGRAM_SHARED_BOT_USERNAME` | optional: the bot's username without `@`. Unset, it is read once with `getMe` |
+
+   Set these in the Heroku Dashboard under crontal-agent → Settings → Config Vars.
+   If the BotFather token was shared in chat, revoke it in BotFather and use the
+   replacement.
+
+   Both are host-only (`_HOST_ONLY_ENV` in `server.py`): no tenant, harness or API is
+   given them, and the token is redacted from request logs and errors. The bot is on
+   only when both are set and the host runs the tenant registry
+   (`HANDLER_TENANT_REGISTRY=1`); a weak or missing secret leaves it off with an
+   ERROR in the log. On any other host they are ignored with a warning.
+3. **Register the webhook** once the release with this code is running (and again
+   whenever the host's public URL or the secret changes):
+
+   ```bash
+   HANDLER_URL=https://crontal-agent-940cc88dda66.herokuapp.com deploy/telegram-webhook.sh set
+   deploy/telegram-webhook.sh info     # url, pending_update_count, last_error_message
+   ```
+
+   This runs `python -m handler.runtime.integrations.telegram.webhook set --url
+   <HANDLER_URL>/telegram/webhook` in a one-off dyno, which already has the token and
+   secret in its environment. It calls `setWebhook` (with the secret,
+   `allowed_updates: message, callback_query`, `max_connections: 10`) and
+   `setMyCommands`. Registration is a separate step rather than a start-up call so
+   that restarts and extra dynos never touch the bot's settings.
+4. **Check:** `GET /api/connections/telegram` for a paid tenant's user (Crontal calls it
+   with the tenant's admin key and `X-Handler-User`) answers `"available": true` with
+   the bot's username.
+
+A bot with a webhook can't be polled (Telegram answers `getUpdates` with 409), so
+don't reuse the shared bot's token for a per-instance bot.
+
+### Why a webhook, not polling
+
+The registry host has no per-tenant tasks, and a host-level poller would be the one
+free-running loop doing network I/O for a feature most tenants don't use. A webhook
+needs no task at all: Telegram calls `POST /telegram/webhook` on the host, the request
+is checked and handled, and the answer tells Telegram whether to retry. Heroku has
+the public HTTPS URL a webhook needs. (The personal instance is reachable only over
+Tailscale, so it keeps polling its own bot.)
+
+### Inbound: the webhook
+
+`POST /telegram/webhook` is a host-level route, outside every tenant (like
+`/platform`). It answers 401 unless `X-Telegram-Bot-Api-Secret-Token` equals the
+secret (constant-time compare). Each update is handled in the request:
+
+- Groups, channels and messages from bots are ignored. Edits and other update kinds
+  aren't requested.
+- `/start <code>` links (below). `/disconnect` unlinks the sender. Neither needs a
+  tenant to be loaded first.
+- Anything else is routed by the sender, `from.id`, through the link table: the
+  linked tenant's context is loaded (built on demand, like a request with a valid
+  credential) and the update is handed to that tenant's `TelegramService` with a
+  mapping that contains **only the sender**, so it can act as nobody else. From
+  there it is the per-instance behaviour described above: threads
+  `chat:<user>:tg-<chat id>`, `/new`, `/help`, files into the user's uploads,
+  approval and question buttons, typed answers by reply, and the reply to Telegram
+  when the run ends.
+- Button presses are routed the same way. A button token is looked up in the
+  presser's tenant's own `telegram_prompts` table, and must match the chat and
+  message it was sent to, so a token from another tenant, chat or user is "no longer
+  valid".
+- An unlinked sender gets one reply pointing to Crontal → Settings → Email → Telegram, at
+  most once per 10 minutes per sender (`/start` without a code is always answered).
+  An unlinked button press is answered with a toast.
+- A failure answers 500, so Telegram retries the update. Repeats are harmless: a
+  message's event has an idempotency key (`<user>:telegram:<chat>:<message id>`). An
+  update that fails 3 times is answered 200 and logged, so it can't block the bot.
+
+### Linking
+
+1. Crontal calls `POST /api/connections/telegram/start` for the signed-in user and
+   gets `{"url": "https://t.me/<bot>?start=<code>", "expires_at"}`. The code is
+   random (192 bits), single use, and expires after 10 minutes. A new start replaces
+   the user's pending code.
+2. The user opens the link; Telegram opens the bot and sends `/start <code>`.
+3. The bot checks that the code is valid, the tenant still has a paid plan, and the
+   user still exists. It spends the code and writes the link in one transaction, records
+   the chat (so notifications reach it before the first message) and replies
+   "Connected to Crontal as <name> (<company>)". The company is the merchant name
+   from Crontal's identity, when known.
+
+One Telegram account is linked to one Crontal user at a time, and one user to one
+Telegram account. Linking again replaces whichever link either side had; a user
+whose old account was replaced is told so in that chat.
+
+The link table lives in the control schema, not in a tenant:
+`handler_control.telegram_links` (bot, telegram_user_id → tenant, user_id, chat_id,
+username, first_name, linked_at, last_message_at) and
+`handler_control.telegram_link_codes`. Like the rest of the control schema, the DDL is
+idempotent and applied at start (`links.py` `LINKS_DDL`). Each tenant's own telegram
+tables (`telegram_chats`, `telegram_prompts`, `telegram_sent`) hold its chats,
+buttons and sent parts as for a per-instance bot.
+
+### The user API (Crontal → Handler)
+
+Served to every tenant, for the acting user: the signed-in user, or the user an admin
+key names with `X-Handler-User` (a bare admin key gets 400). Not admin-only.
+
+| Call | Answer |
+|---|---|
+| `GET /api/connections/telegram` | `{"available": bool, "reason": null \| "not_configured" \| "plan", "bot_username": str \| null, "link": null \| {"telegram_user_id", "username", "first_name", "linked_at", "last_message_at"}, "pending": null \| {"url", "expires_at"}}` |
+| `POST /api/connections/telegram/start` | `{"url", "expires_at"}`. 503 when the shared bot isn't configured (or Telegram can't name the bot), 403 `plan_requires_upgrade` with `feature: "telegram"` on a plan without it, 409 `{"detail"}` when already linked |
+| `DELETE /api/connections/telegram` | `{"ok": true}`. Removes the link and any pending code and tells the chat "Disconnected". Allowed on every plan |
+
+`reason` is `not_configured` when the host has no shared bot (or the tenant runs a
+bot of its own), and `plan` when the plan lacks `telegram`. These routes are open
+on plans without the console (plan_guard.py).
+
+### Plans and limits
+
+- `telegram` is a plan limit: true on paid, false on free (plan-limits.md).
+- Linking needs it. A linked user whose tenant is (now) without it gets "Telegram
+  needs a paid Crontal plan" (once per 10 minutes) and **no event is created**:
+  nothing is held or processed later. Replies and notifications stop too. The link is
+  kept, so it works again after an upgrade. Disconnecting works on every plan.
+- A Telegram message is a `chat.message` and counts against the monthly inputs like a
+  web chat message. Over the limit, the sender is told and the message isn't run.
+- File size (20 MB) and storage limits are those of web uploads.
+
+### Notifications and replies
+
+The shared bot sends replies, approval prompts, and questions for Telegram
+conversations. Workspace notifications stay in Crontal. The sink uses the tenant's
+links to find the recipient, and refreshes the mapping on link, unlink, and delivery.
+
+### Disconnecting
+
+- From Crontal: `DELETE /api/connections/telegram`.
+- From Telegram: `/disconnect`.
+
+Either removes the link at once; the user's threads stay in Crontal.
+
+### Per-merchant bots later
+
+Every link and code row has a `bot` key; the shared bot's is `shared`. A merchant's
+own bot would:
+
+- keep its token in the tenant's sealed secrets (as `HANDLER_TELEGRAM_BOT_TOKEN`
+  already is) and get its own webhook route (for example
+  `/telegram/webhook/<tenant>`, with its own secret) instead of polling;
+- use `bot = <tenant>` in the same tables, so a Telegram account can be linked to the
+  shared bot and a merchant bot independently, and the same API (with a bot
+  parameter) and routing (by `bot`, then `from.id`).
+
+Until then, a tenant that enables the per-instance `telegram` integration uses only
+its own bot; the shared bot answers it as unavailable, so the two never handle the
+same thread keys.
+
+### Limits and open points (shared bot)
+
+- One host process: the link-change refresh of a tenant's cached mapping is in
+  process. With several processes, another process picks it up on its next
+  delivery or context rebuild (the sink's delivery always reloads it).
+- Typing indicators and the per-sender notice limit are per process.
+- Telegram may deliver updates for one chat concurrently (up to `max_connections`);
+  two messages sent within moments can be queued in either order.
+- A tenant disabled in the registry answers "isn't available right now".
+- Users manage their link under Crontal → Settings → Email → Telegram.

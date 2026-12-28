@@ -46,6 +46,8 @@ from .integrations.crontal import CrontalIntegration, crontal_tools
 from .integrations.crontal.connector import CrontalDiscovery, discovery_settings
 from .integrations.crontal.sink import crontal_sink_from_config
 from .integrations.base import IntegrationConfig, IntegrationContext, TimerKind
+from .integrations.telegram.shared import HOST_ENV as TELEGRAM_SHARED_ENV
+from .integrations.telegram.shared import SharedBot, shared_webhook_router
 from .integrations.registry import (
     IntegrationRegistry,
     LoadedIntegrations,
@@ -409,8 +411,9 @@ PLATFORM_KEY_ENV = "HANDLER_PLATFORM_KEY"
 TENANT_SECRET_ENV = "HANDLER_TENANT_SECRET_KEY"
 # HANDLER_ALLOWED_HARNESSES is read once from the host's own environment and
 # applies to every instance and tenant; none can widen it.
+# The shared Crontal Telegram bot's token and webhook secret are the host's alone.
 _HOST_ONLY_ENV = {REGISTRY_ENV, PLATFORM_KEY_ENV, TENANT_SECRET_ENV, "HANDLER_INSTANCES",
-                  ALLOWED_HARNESSES_ENV}
+                  ALLOWED_HARNESSES_ENV, *TELEGRAM_SHARED_ENV}
 
 # Thread types the core owns; integrations may not redefine them.
 CORE_THREAD_TYPES = frozenset({"chat", "automation"})
@@ -503,6 +506,7 @@ class HostServices:
         self.timer = HostTimer(self.directory, **timer_settings(env))
         self.workspaces = WorkspaceBackstop(sync_interval)
         self.on_tenant_changed: list = []  # e.g. the registry host re-reads the row
+        self.telegram_shared: SharedBot | None = None  # the registry host's Crontal bot
         self._stop: asyncio.Event | None = None
         self._tasks: list[asyncio.Task] = []
 
@@ -571,8 +575,10 @@ class HostServices:
 def instance_configs(args: argparse.Namespace, env: Mapping[str, str]):
     """Resolve immutable instance inputs without ever rebinding process env."""
     raw = env.get("HANDLER_INSTANCES", "").strip()
+    # The shared bot's secrets never reach an instance (or its harness's environment).
+    env = {k: v for k, v in env.items() if k not in TELEGRAM_SHARED_ENV}
     if not raw:
-        return [("", args, dict(env), "")]
+        return [("", args, env, "")]
     names = [name.strip() for name in raw.split(",")]
     if not names or len(names) != len(set(names)) or "main" not in names:
         raise ValueError("HANDLER_INSTANCES must contain main and unique instance names")
@@ -754,6 +760,7 @@ def create_registry_host(args: argparse.Namespace, env: dict[str, str], configs:
 
     services = HostServices(env, sync_interval=args.sync_interval, gate=gate)
     services.attach_hub(hub)
+    services.telegram_shared = SharedBot.from_env(env, hub, services.tenants)
 
     async def build(name: str) -> TenantContext:
         # Read afresh: a context is built from the row as it is now (new secrets,
@@ -784,6 +791,9 @@ def create_registry_host(args: argparse.Namespace, env: dict[str, str], configs:
     async def lifespan(host):
         try:
             await registry.setup()
+            if services.telegram_shared is not None:
+                await services.telegram_shared.links.setup()
+                logger.info("shared Telegram bot on (webhook %s)", "/telegram/webhook")
             await registry.import_once(_imported_tenants(args, env, configs, registry))
             validate(await registry.list())
             await tenants.load()
@@ -801,6 +811,8 @@ def create_registry_host(args: argparse.Namespace, env: dict[str, str], configs:
     host = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     host.include_router(platform_router(registry, tenants, platform_key,
                                         allowed_harnesses=allowed_harnesses))
+    if services.telegram_shared is not None:
+        host.include_router(shared_webhook_router(services.telegram_shared))
     host.mount("/", tenants)
     host.state.tenants, host.state.registry, host.state.run_gate = tenants, registry, gate
     host.state.services = services
@@ -814,6 +826,9 @@ def create_host(args: argparse.Namespace, env: Mapping[str, str] | None = None) 
     main_limits.configure(env)
     if env.get(REGISTRY_ENV) == "1":
         return create_registry_host(args, env, configs)
+    if any(env.get(key) for key in TELEGRAM_SHARED_ENV):
+        logger.warning("the shared Telegram bot needs the tenant registry "
+                       "(%s=1); it stays off on this host", REGISTRY_ENV)
     allowed_harnesses = parse_allowed_harnesses(env.get(ALLOWED_HARNESSES_ENV))
     hubs = _shared_hubs(configs, env)
     # One run cap for the whole process, as on the registry host. Env-defined
@@ -1158,12 +1173,14 @@ async def _build_tenant_context(args, env, *, host, base_path, instance_name, re
         google_oauth = google_oauth_from_env(store, env=env)  # None unless GOOGLE_OAUTH_* are set
         google = (google_oauth, plan_limits,
                   parse_origins(env.get("HANDLER_RETURN_TO_ORIGINS", "")))
+        gmail_tools = None
         if google_oauth is not None:
-            gateway.register(GmailTools(
+            gmail_tools = GmailTools(
                 google_oauth,
                 workspace_for=lambda key: config.workspaces_dir / thread_slug(key),
                 owner_for=lambda ctx: (user_owner(ctx.user_id)
-                                       if ctx.user_id else INSTANCE_OWNER)))
+                                       if ctx.user_id else INSTANCE_OWNER))
+            gateway.register(gmail_tools)
 
         # Grants: a save in this process applies at once (settings listener); one
         # made elsewhere is picked up by the version check before each run.
@@ -1205,7 +1222,8 @@ async def _build_tenant_context(args, env, *, host, base_path, instance_name, re
             bus=bus, settings=settings, gateway=gateway, outbox=outbox,
             notifier=notifier, auth=auth, workspaces_dir=config.workspaces_dir,
             workspace_sync=workspace_sync, file_store=file_store, services=host,
-            extra={"on_tools_changed": tools_changed, "uploads": uploads,
+            extra={"on_tools_changed": tools_changed, "google_oauth": google_oauth,
+                   "gmail_tools": gmail_tools, "uploads": uploads,
                    "questions": questions})
         contributions = integrations.collect_runtime(
             integration_ctx, reserved_tools={spec.name for spec in gateway.specs()})
@@ -1213,6 +1231,21 @@ async def _build_tenant_context(args, env, *, host, base_path, instance_name, re
             gateway.register(tool_set)
         for _, sink in contributions.sinks:
             outbox.register(sink)
+        telegram = None
+        shared_bot = getattr(host, "telegram_shared", None)
+        if shared_bot is not None and "telegram" not in integrations.names:
+            # The shared Crontal bot (integrations/telegram/shared.py). A tenant that
+            # runs a bot of its own (the `telegram` integration) keeps only that one.
+            from .integrations.telegram.service import TelegramService
+            from .integrations.telegram.sink import TelegramSink
+
+            telegram = TelegramService(
+                store=store, bus=bus, token=shared_bot.token, tenant=name,
+                harness=settings.harness_source("chat"), uploads=uploads, users=auth.users,
+                gateway=gateway, questions=questions, transport=shared_bot.transport,
+                shared=shared_bot, limits=plan_limits, crontal_identity=crontal_id)
+            await telegram.load_config()  # what the sink's accepts() reads
+            outbox.register(TelegramSink(telegram))
         intake_observers.extend(o for _, o in contributions.email_intake_observers)
         routes.update(contributions.route_bindings)
         webhook_secret = env.get("HANDLER_WEBHOOK_SECRET")
@@ -1274,6 +1307,7 @@ async def _build_tenant_context(args, env, *, host, base_path, instance_name, re
                                     effective_tool_names=effective_tool_names,
                                     log_file=_log_file(args), artifact_store=artifact_store,
                                     google=google, integrations=integrations,
+                                    telegram=telegram,
                                     email_ingest=routes.get(EMAIL_INGEST))
 
         # Time-driven work: the host timer calls these for this tenant's due rows.

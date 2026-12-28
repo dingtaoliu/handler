@@ -74,6 +74,7 @@ Notes on the tools:
 - **Grant rules.** `gmail.*` works as a grant rule; for example, `{"gmail.*": "deny", "gmail.search": "allow"}`.
 - **Drafts are for a human to send.** Every draft tool's description says drafts wait for a human to review and send, and that a draft is not sent. Sending goes through `gmail_send`/`gmail_send_draft` and an approval (§1.1).
 - **When the tools exist.** The tools are registered only when `GOOGLE_OAUTH_CLIENT_ID` and `GOOGLE_OAUTH_CLIENT_SECRET` are set. Before a connection exists, they return "Gmail is not connected …".
+- **Automation archive.** On instances with the mailbox integration, scheduled runs add the Gmail messages returned by their search and read tools to the workspace Email inbox. The archive is scoped to the Handler owner and connected Google account. Personal archives are visible to their owner, and instance-level archives are visible to admins. Attachments are retrieved from the same Google account on demand.
 
 ### Configuration
 

@@ -3,9 +3,8 @@
 Telegram's HTML parse mode is the forgiving one: only `<`, `>` and `&` need
 escaping, and it has bold, italic, strike, code, pre and links. `to_html`
 converts the common Markdown the agent produces (headings, bold, italics, inline
-code, code fences, links, bullet lists, tables as preformatted text). Anything it
-gets wrong is refused by Telegram as a parse error, and the sender then sends
-that chunk's Markdown source as plain text (`chunks` returns both).
+code, code fences, links, bullet lists, and table rows that wrap). When Telegram
+rejects the formatting, the sender strips the HTML and keeps link destinations.
 
 Telegram's limit is 4096 characters per message, counted in UTF-16 code units
 after parsing. Sources are cut at line boundaries (a code fence cut in two is
@@ -16,6 +15,7 @@ from __future__ import annotations
 
 import html
 import re
+from html.parser import HTMLParser
 
 MAX_MESSAGE = 4096
 SOURCE_LIMIT = 3800  # source characters per chunk before conversion
@@ -24,6 +24,8 @@ _FENCE = re.compile(r"^\s*```(.*)$")
 _HEADING = re.compile(r"^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$")
 _BULLET = re.compile(r"^(\s*)[-*+]\s+(.*)$")
 _TABLE_ROW = re.compile(r"^\s*\|.*\|\s*$")
+_TABLE_DIVIDER = re.compile(r"^\s*\|(?:\s*:?-+:?\s*\|)+\s*$")
+_TABLE_PIPE = re.compile(r"(?<!\\)\|")
 _INLINE_CODE = re.compile(r"(`+)(.+?)\1", re.S)
 _LINK = re.compile(r"\[([^\]\n]+)\]\((https?://[^\s)]+)\)")
 _BOLD = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*|__(?=\S)(.+?)(?<=\S)__")
@@ -71,12 +73,6 @@ def to_html(markdown: str) -> str:
     out: list[str] = []
     code: list[str] | None = None
     language = ""
-    table: list[str] = []
-
-    def flush_table() -> None:
-        if table:
-            out.append("<pre>" + _escape("\n".join(table)) + "</pre>")
-            table.clear()
 
     for line in markdown.split("\n"):
         fence = _FENCE.match(line)
@@ -89,23 +85,48 @@ def to_html(markdown: str) -> str:
                 code.append(line)
             continue
         if fence:
-            flush_table()
             code, language = [], re.sub(r"[^\w+-]", "", fence.group(1).strip())
             continue
         if _TABLE_ROW.match(line):
-            table.append(line.strip())
+            if not _TABLE_DIVIDER.fullmatch(line):
+                cells = _TABLE_PIPE.split(line.strip()[1:-1])
+                out.append(" · ".join(_inline(cell.strip().replace(r"\|", "|")) for cell in cells))
             continue
-        flush_table()
         if heading := _HEADING.match(line):
             out.append(f"<b>{_inline(heading.group(1))}</b>")
         elif bullet := _BULLET.match(line):
             out.append(f"{bullet.group(1)}• {_inline(bullet.group(2))}")
         else:
             out.append(_inline(line))
-    flush_table()
     if code is not None:  # an unclosed fence: still preformatted
         out.append("<pre>" + _escape("\n".join(code)) + "</pre>")
     return "\n".join(out)
+
+
+class _PlainText(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self.link: str | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "a":
+            self.link = dict(attrs).get("href")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a" and self.link:
+            self.parts.append(f" ({self.link})")
+            self.link = None
+
+    def handle_data(self, data: str) -> None:
+        self.parts.append(data)
+
+
+def plain_text(markup: str) -> str:
+    parser = _PlainText()
+    parser.feed(markup)
+    parser.close()
+    return "".join(parser.parts)
 
 
 def split_source(text: str, limit: int = SOURCE_LIMIT) -> list[str]:

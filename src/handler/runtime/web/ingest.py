@@ -12,6 +12,8 @@ from typing import Awaitable, Callable
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from ..integrations.crontal.email import EmailFetch, mail_event
+from ..integrations.mailbox.events import EVENT_TYPE as MAIL_RECEIVED
 from ..store.base import EventQueue
 from ..tenancy.limits import OverLimit
 from ..types import Event, Lane, ThreadSpec, ThreadType
@@ -52,13 +54,16 @@ def crontal_ingest_router(
     secret: str,
     *,
     harness: Harness = "codex",
+    email_fetch: EmailFetch | None = None,
 ) -> APIRouter:
-    """POST /ingest/crontal: Crontal notification → crontal.notification event."""
-    return crontal_ingest_router_for(lambda: (queue, secret, harness))
+    """POST /ingest/crontal: signed Crontal notifications and email receipts."""
+    email_binding = (lambda: (email_fetch, harness)) if email_fetch else None
+    return crontal_ingest_router_for(lambda: (queue, secret, harness), email_binding)
 
 
 def crontal_ingest_router_for(
     binding: Callable[[], tuple[EventQueue, str, Harness]],
+    email_binding: Callable[[], tuple[EmailFetch, Harness] | None] | None = None,
 ) -> APIRouter:
     """`/ingest/crontal` for the tenant `binding()` returns, read once per request:
     its queue, webhook secret and harness source."""
@@ -72,6 +77,23 @@ def crontal_ingest_router_for(
             raise HTTPException(status_code=401, detail="invalid signature")
         try:
             note = json.loads(body)
+            if not isinstance(note, dict):
+                raise ValueError
+        except ValueError:
+            raise HTTPException(status_code=422, detail="invalid notification body") from None
+        if note.get("type") == MAIL_RECEIVED:
+            bound = email_binding() if email_binding else None
+            if bound is None:
+                raise HTTPException(503, "Crontal email is unavailable")
+            fetch, mail_harness = bound
+            harness_name = mail_harness if isinstance(mail_harness, str) else await mail_harness()
+            result = await mail_event(note, fetch, harness_name)
+            if result is None:
+                return JSONResponse({"skipped": True})
+            event, spec = result
+            return await _enqueue(queue, event, spec)
+
+        try:
             note_id = str(note["id"])
             merchant_wide = note.get("scope") == MERCHANT_SCOPE
             if note.get("scope") is not None and not merchant_wide:
@@ -98,13 +120,16 @@ def crontal_ingest_router_for(
         )
         spec = ThreadSpec(key=key, type=ThreadType.CRONTAL, lane=Lane.BACKGROUND,
                           owner_user_id=recipient, harness=harness_name)
-        new = await queue.put(event, spec)
-        logger.info("crontal notification", extra={"notification_id": note_id,
-                                                   "scope": MERCHANT_SCOPE if merchant_wide else "user",
-                                                   "thread_key": key, "duplicate": not new})
-        held = ({"held": True} if new.action == "held" else {"over_limit": True}) \
-            if isinstance(new, OverLimit) else {}
-        return JSONResponse({"thread_key": key, "duplicate": not new, **held},
-                            status_code=202 if new else 200)
+        return await _enqueue(queue, event, spec)
 
     return router
+
+
+async def _enqueue(queue: EventQueue, event: Event, spec: ThreadSpec) -> JSONResponse:
+    new = await queue.put(event, spec)
+    logger.info("crontal event", extra={"event_type": event.type,
+                                       "thread_key": spec.key, "duplicate": not new})
+    held = ({"held": True} if new.action == "held" else {"over_limit": True}) \
+        if isinstance(new, OverLimit) else {}
+    return JSONResponse({"thread_key": spec.key, "duplicate": not new, **held},
+                        status_code=202 if new else 200)

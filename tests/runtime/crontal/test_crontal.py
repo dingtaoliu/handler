@@ -194,3 +194,52 @@ async def test_connector_curates_tools_and_acts_as_user(tmp_path):
         assert not (await gateway.call(chat, "crontal_get_rfqs", {})).is_error
         assert fake.calls[-1][2] == "501" and fake.obo[-1] == "17"
         await store.close()
+
+
+async def test_ingest_fetches_and_deduplicates_crontal_mail_for_the_owner(tmp_path):
+    from handler.runtime.auth import Principal, can_see_thread
+
+    store = SQLiteStore(tmp_path / "mail.db")
+    received = []
+
+    async def fetch(event_id, fetch_token):
+        received.append((event_id, fetch_token))
+        return {
+            "id": 41, "mailbox_id": 3, "owner_user_id": 17,
+            "thread_id": "conversation", "mailbox_email": "owner@example.com",
+            "subject": "Booking confirmation", "received_at": "2026-11-23T12:00:00Z",
+            "headers": {"from": "Supplier <supplier@example.com>"},
+            "body_text": "Private message", "body_truncated": False,
+            "attachments": [{"filename": "booking.pdf", "size": 10}],
+        }
+
+    app = FastAPI()
+    app.include_router(crontal_ingest_router(store, SECRET, email_fetch=fetch))
+    token = "a" * 43
+    body = json.dumps({
+        "id": "99", "type": "mail.received", "entity_type": "email_message",
+        "entity_id": 41, "recipient_user_id": 17,
+        "data": {"mailbox_id": 3, "fetch_token": token},
+    }).encode()
+    with TestClient(app) as client:
+        assert client.post("/ingest/crontal", content=body).status_code == 401
+        assert received == []
+        accepted = client.post("/ingest/crontal", content=body,
+                               headers={"x-crontal-signature": sign(SECRET, body)})
+        assert accepted.status_code == 202
+        assert client.post("/ingest/crontal", content=body, headers={
+            "x-crontal-signature": sign(SECRET, body),
+        }).status_code == 200
+
+    key = accepted.json()["thread_key"]
+    assert can_see_thread(Principal("17", "member", "user_token"), key)
+    assert not can_see_thread(Principal("18", "member", "user_token"), key)
+    thread = await store.get_thread(key)
+    assert thread.type == ThreadType.CRONTAL_MAIL and thread.owner_user_id == "17"
+    queued, = await store.pending_events(key)
+    assert queued.type == "mail.received" and queued.user_id == "17"
+    assert queued.payload["body_text"] == "Private message"
+    assert queued.payload["from"]["address"] == "supplier@example.com"
+    assert token not in json.dumps(queued.payload)
+    assert received == [(99, token), (99, token)]
+    await store.close()

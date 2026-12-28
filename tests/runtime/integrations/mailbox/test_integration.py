@@ -147,6 +147,23 @@ async def test_conversations_scope_messages_and_attachments_to_mailbox(tmp_path,
         assert len((await client.get(path, headers=owner)).json()["messages"]) == 2
         assert (await client.get(path, headers=other)).status_code == 404
 
+        archive = f"/api/mailboxes/{mailbox_id}/archive"
+        assert (await client.get(archive, headers=other)).status_code == 404
+        assert (await client.get(archive, headers=admin)).status_code == 404
+        filtered = await client.get("/api/mailboxes/conversations", headers=owner,
+                                    params={"exclude": mailbox_id})
+        assert filtered.json()["mailboxes"] == [] and filtered.json()["threads"] == []
+        mailbox.enabled = False
+        await integration_.mail_store.put_mailbox(mailbox)
+        exported = await client.get(archive, headers=owner)
+        assert exported.status_code == 200 and PASSWORD not in exported.text
+        assert exported.json()["mailbox"]["enabled"] is False
+        assert len(exported.json()["messages"]) == 2
+        assert exported.json()["inbox"]["last_uid"] >= 1
+        export_attachment = f"{archive}/messages/{messages[0]['id']}/attachments/0"
+        assert (await client.get(export_attachment, headers=other)).status_code == 404
+        assert (await client.get(export_attachment, headers=owner)).content == b"attachment content"
+
 
 async def test_api_never_returns_secrets_and_instances_are_isolated(tmp_path, monkeypatch,
                                                                     fake):

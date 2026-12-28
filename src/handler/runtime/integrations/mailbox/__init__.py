@@ -131,6 +131,7 @@ class MailboxIntegration(Integration):
         if key in self._built:
             return self._built[key]
         from ...gateway.secret_box import EncryptedSecrets
+        from .gmail_archive import GmailArchive
         from .poller import MailboxPoller
         from .service import MailboxService
         from .store import MailStore
@@ -154,7 +155,11 @@ class MailboxIntegration(Integration):
 
             self.intake = IntakeArchive(
                 service, (ctx.env.get("HANDLER_EMAIL_INTAKE_ADDRESS") or "").strip() or None)
-        self._built[key] = (service, mail_store, poller)
+        gmail_tools = ctx.extra.get("gmail_tools")
+        gmail_archive = GmailArchive(mail_store, ctx.extra.get("google_oauth"), gmail_tools)
+        if gmail_tools is not None:
+            gmail_tools.archive = gmail_archive.record
+        self._built[key] = (service, mail_store, poller, gmail_archive)
         self.service, self.mail_store, self.poller = service, mail_store, poller
         return self._built[key]
 
@@ -165,15 +170,15 @@ class MailboxIntegration(Integration):
 
         def piece(index: int):
             return tenant.local(lambda integration, ctx: integration._parts(ctx)[index],
-                                ("service", "mail_store", "poller")[index])
+                                ("service", "mail_store", "poller", "gmail_archive")[index])
 
-        return [mailboxes_router(piece(0), piece(1), piece(2), tenant.auth)]
+        return [mailboxes_router(piece(0), piece(1), piece(2), tenant.auth, piece(3))]
 
     def tool_sets(self, ctx: IntegrationContext) -> list[Any]:
         from ...run import thread_slug
         from .tools import MailTools
 
-        service, mail_store, _ = self._parts(ctx)
+        service, mail_store, _, _ = self._parts(ctx)
         workspaces_dir = ctx.workspaces_dir
         tools = MailTools(service, mail_store,
                           workspace_for=lambda key: workspaces_dir / thread_slug(key),
@@ -194,9 +199,9 @@ class MailboxIntegration(Integration):
                           timeout_seconds=POLL_KIND_TIMEOUT_SECONDS)]
 
     async def _poll_due(self, ctx: IntegrationContext, item: Any):
-        _, _, poller = self._parts(ctx)
+        _, _, poller, _ = self._parts(ctx)
         return await poller.poll_due(item.ref)
 
     async def _backfill_polls(self, ctx: IntegrationContext) -> None:
-        _, _, poller = self._parts(ctx)
+        _, _, poller, _ = self._parts(ctx)
         await poller.backfill()

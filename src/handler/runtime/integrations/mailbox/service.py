@@ -411,11 +411,13 @@ class MailboxService:
             "attachments": attachments, "size": size if size is not None else len(raw),
             "saved_dir": saved_dir, "woke": should_wake,
         }
-        await self.mail.add_message(
+        inserted = await self.mail.add_message(
             row, conversation={"subject": parsed.subject,
                                "norm_subject": normalize_subject(parsed.subject),
                                "participants": merged, "last_message_at": date},
             refs=[parsed.message_id, *parsed.parent_ids])
+        if not inserted:
+            return "duplicate"
         if not should_wake:
             return "stored"
         conversation = await self.mail.get_conversation(mailbox.id, conversation_id) or {}

@@ -105,3 +105,46 @@ async def test_enabled_on_one_instance_only(tmp_path, monkeypatch):
                                             "sinks": set(), "connector": []}
     assert snaps["bss"] == legacy["bss"]
     assert set(snaps["bss"]["thread_types"]) >= {"crontal"}
+
+
+async def test_crontal_mail_fetch_uses_webhook_tenants_credentials(tmp_path, monkeypatch):
+    import json
+
+    from handler.runtime.integrations.crontal import email as crontal_email
+    from handler.runtime.web.ingest import sign
+
+    calls = []
+
+    async def fetch(origin, agent_token, event_id, token):
+        calls.append((origin, agent_token, event_id, token))
+        return {
+            "id": 41, "mailbox_id": 3, "owner_user_id": 17,
+            "thread_id": "conversation", "mailbox_email": "owner@example.com",
+            "subject": "Booking", "received_at": "2026-11-23T12:00:00Z",
+            "headers": {}, "attachments": [],
+            "body_text": "New booking", "body_truncated": False,
+        }
+
+    monkeypatch.setattr(crontal_email, "fetch_email", fetch)
+    env = {**config(tmp_path), **CRONTAL_ENV,
+           "HANDLER_INTEGRATIONS": "crontal", "HANDLER_I_BSS__INTEGRATIONS": "crontal"}
+    token = "b" * 43
+    body = json.dumps({"id": "9", "type": "mail.received", "entity_type": "email_message",
+                       "entity_id": 41, "recipient_user_id": 17,
+                       "data": {"mailbox_id": 3, "fetch_token": token}}).encode()
+    async with serving(env, monkeypatch) as (client, host, _):
+        path = "/i/bss/ingest/crontal"
+        bad = await client.post(path, content=body, headers={
+            "X-Crontal-Signature": sign("main-hook", body),
+        })
+        assert bad.status_code == 401
+        assert calls == []
+        ok = await client.post(path, content=body, headers={
+            "X-Crontal-Signature": sign("bss-hook", body),
+        })
+        assert ok.status_code == 202
+        assert calls == [("http://crontal.invalid", "bss-agent", 9, token)]
+        key = ok.json()["thread_key"]
+        bss = await instance_app(host, "bss").context.store.pending_events(key)
+        assert [event.type for event in bss] == ["mail.received"]
+        assert await instance_app(host, "main").context.store.pending_events(key) == []

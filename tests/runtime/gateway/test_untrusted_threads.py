@@ -160,6 +160,11 @@ def test_curated_crontal_tools_are_classified():
     assert policy.decide(EMAIL, curated("app_add_demand_listings"), {})[0] == Decision.ALLOW
     assert policy.decide(EMAIL, curated("app_define_shape"), {})[0] == Decision.ASK
     assert policy.decide(CHAT, curated("app_publish_rfq"), {})[0] == Decision.ALLOW
+    crontal_mail = RunContext(run_id="r", thread_key="crontal_mail:1:4:abc")
+    assert policy.decide(crontal_mail, curated("app_create_received_rfq"),
+                         {"name": "x"})[0] == Decision.ALLOW
+    assert policy.decide(crontal_mail, curated("app_publish_rfq"),
+                         {"rfq_id": 1})[0] == Decision.ASK
 
 
 MAIL = RunContext(run_id="r", thread_key="mail:mbx1:conv1")
@@ -186,3 +191,14 @@ def test_mailbox_drafts_stay_allowed_but_memory_does_not():
     assert policy.decide(MAIL, spec("memory.write", Risk.WRITE_INTERNAL), {})[0] \
         == Decision.ASK
     assert policy.decide(MAIL, spec("shell.exec", Risk.EXEC), {})[0] == Decision.ASK
+
+
+def test_crontal_mail_threads_are_untrusted(call_spec):
+    """Crontal-polled mail is written by outsiders too: the same floor applies."""
+    policy = GrantPolicy(PROD)
+    ctx = RunContext(run_id="r", thread_key="crontal_mail:1:4:abc")
+    for method, path, body in OUTWARD:
+        decision, reason = policy.decide(ctx, call_spec, {"method": method, "path": path,
+                                                          "json": body})
+        assert decision == Decision.ASK, (method, path)
+        assert "crontal_mail thread carries outside input" in reason

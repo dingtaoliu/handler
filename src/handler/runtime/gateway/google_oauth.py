@@ -255,7 +255,8 @@ class GoogleOAuth:
                 cached = await self._refresh(connection)
                 self._tokens[connection.id] = cached
         return UpstreamAccess(url="https://gmail.googleapis.com",
-                              headers={"Authorization": f"Bearer {cached[0]}"})
+                              headers={"Authorization": f"Bearer {cached[0]}"},
+                              account=connection.external_ref)
 
     async def _refresh(self, connection: Connection) -> tuple[str, float]:
         try:

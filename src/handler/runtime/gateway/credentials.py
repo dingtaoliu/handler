@@ -18,6 +18,7 @@ class UpstreamAccess:
     url: str
     headers: dict[str, str] = field(default_factory=dict)
     expires_at: datetime | None = None
+    account: str | None = None
 
 
 class NeedsReauth(Exception):

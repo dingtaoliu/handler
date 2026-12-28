@@ -131,6 +131,8 @@ class ThreadsSettings(Section):
                                        description="Scheduled jobs.")
     crontal: ThreadSettings = Field(default_factory=ThreadSettings, title="Crontal",
                                     description="Notifications from Crontal (RFQs, bids).")
+    crontal_mail: ThreadSettings = Field(default_factory=ThreadSettings, title="Crontal email",
+                                         description="Incoming mail archived in Crontal.")
     email: ThreadSettings = Field(default_factory=ThreadSettings, title="Email intake",
                                   description="Emails forwarded to the intake address.")
     mail: ThreadSettings = Field(default_factory=ThreadSettings, title="Mailboxes",
@@ -146,6 +148,8 @@ class ThreadsSettings(Section):
                 value = {**value, "email": value["crontal"]}
             if "mail" not in value and ("email" in value or "crontal" in value):
                 value = {**value, "mail": value.get("email") or value["crontal"]}
+            if "crontal_mail" not in value and "mail" in value:
+                value = {**value, "crontal_mail": value["mail"]}
         return value
 
 
@@ -467,6 +471,8 @@ class SettingsService:
             if entry is None:
                 if name in ("email", "mail") and ("crontal" in value or "email" in value):
                     continue  # copied from the closest type (ThreadsSettings validator)
+                if name == "crontal_mail" and any(k in value for k in ("mail", "email", "crontal")):
+                    continue
                 value[name] = {"harness": fallback}
             elif isinstance(entry, dict) and "harness" not in entry:
                 value[name] = {**entry, "harness": fallback}

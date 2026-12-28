@@ -87,6 +87,10 @@ class MailboxPoller:
             done.set_result(None)
         return self.wall() + timedelta(seconds=delay)
 
+    async def wait_mailbox_idle(self, mailbox_id: str) -> None:
+        if done := self._running.get(mailbox_id):
+            await asyncio.shield(done)
+
     async def wait_idle(self) -> None:
         """Wait for polls under way (tests)."""
         while self._running:

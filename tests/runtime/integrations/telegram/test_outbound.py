@@ -71,6 +71,12 @@ def test_long_text_is_split_within_the_limit_and_fences_reopened():
     assert all(utf16_len(h) <= 4096 for _, h in chunks("😀" * 5000))
 
 
+def test_table_rows_wrap_and_keep_inline_formatting():
+    assert to_html(
+        "| Supplier | Quote |\n| :--- | ---: |\n| A \\| B | **$10** |"
+    ) == "Supplier · Quote\nA | B · <b>$10</b>"
+
+
 # ── replies ─────────────────────────────────────────────────────────────────
 
 async def test_reply_goes_back_to_the_chat_as_html(ready):
@@ -87,10 +93,13 @@ async def test_reply_goes_back_to_the_chat_as_html(ready):
 
 async def test_formatting_refused_falls_back_to_plain_text(ready):
     ready.fake.reject_html = True
-    await TelegramSink(ready.service).deliver(finished("**Done** <weird>").payload())
+    await TelegramSink(ready.service).deliver(
+        finished("**Done** <weird> · [Quote](https://x.io/?a=1&b=2)").payload()
+    )
     html, plain = ready.fake.sent
     assert html["parse_mode"] == "HTML"
-    assert "parse_mode" not in plain and plain["text"] == "**Done** <weird>"
+    assert "parse_mode" not in plain
+    assert plain["text"] == "Done <weird> · Quote (https://x.io/?a=1&b=2)"
 
 
 async def test_long_reply_is_split_and_a_retry_sends_only_what_is_missing(ready):

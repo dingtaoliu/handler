@@ -54,6 +54,10 @@ CRONTAL_TOOLS: dict[str, dict[str, Any]] = {
                        "outward": _status_outward},
     "app_publish_rfq": {"risk": "write_external", "rename": "publish_rfq",
                         "outward": lambda args: "publishes an RFQ to suppliers"},
+    # A received RFQ is private to the merchant, never published, and the buyer is
+    # not notified; it waits for the seller's review in the app.
+    "app_create_received_rfq": {"risk": "write_external", "rename": "create_received_rfq",
+                                "outward": lambda args: None},
     "app_add_demand_listings": {"risk": "write_external", "rename": "add_demand_listings",
                                 "outward": lambda args: None},
     "app_delete_demand_listings": {"risk": "write_external",

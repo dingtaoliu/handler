@@ -23,6 +23,7 @@ never unlimited.
 | `connected_mail` | false | true | May connect a mailbox or Gmail |
 | `automations` | false | true | Schedules run, and can be created |
 | `console` | false | true | The admin console and its APIs (below) |
+| `telegram` | false | true | Link to and use the shared Crontal Telegram bot (telegram.md) |
 | `allow_codex` | false | true | The Codex harness may run |
 | `strict_grants` | true | false | The grant floor below |
 | `max_upload_bytes` | 100 MB | none | Total chat uploads kept |
@@ -125,7 +126,7 @@ replay spooled mail: both stay stored and are picked up when this image returns.
 
 Every refusal below is a **403** with `{"error": "plan_requires_upgrade", "feature",
 "plan", "message"}`. `feature` is one of `email`, `automations`, `console`,
-`mailbox` or `gmail`.
+`mailbox`, `gmail` or `telegram`.
 
 **Email.** Signed mail to a free tenant's ingest route gets `feature: "email"`. It is
 not stored, held, spooled or processed, including while the tenant is disabled or
@@ -157,7 +158,8 @@ answer, for any caller:
 - `/api/threads…` (including `POST /api/threads/import`, which counts no input), `/api/runs/…` (including the chat panel's
   `POST /api/runs/{run_id}/retry`), `/api/tasks…`
 - `/api/approvals…`, `/api/questions…`, `/api/notifications…`, `/api/uploads…`
-- `/api/mailboxes…` and `/api/connections/google…` (each answers 403 for its own feature)
+- `/api/mailboxes…`, `/api/connections/google…` and `/api/connections/telegram…` (each
+  answers 403 for its own feature; Telegram's status and disconnect stay open)
 
 Everything else, including `/app`, `/login`, `/login/ticket`, sign-in tickets,
 `/api/settings…`, logs, tools, audit, memory, usage reports and user tokens, gets
