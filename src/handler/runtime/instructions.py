@@ -73,6 +73,11 @@ async def build_instruction_components(
             CRONTAL_CATALOG_GUIDANCE if route_catalog else CRONTAL_DISCOVERY_GUIDANCE
             + (CATALOG_UNAVAILABLE_HINT if crontal_catalog is not None
                and efficiency["route_catalog"] else "")))
+    if has_tools("calculate"):
+        sections.append(PromptComponent("calculate_guidance",
+            "Use calculate for any sum, conversion or total you report; never use web search "
+            "for arithmetic. Add only figures that belong together (alternative options are "
+            "not added)."))
     if has_tools("gmail_"):
         sections.append(PromptComponent("gmail_tool_guidance",
             "If you have gmail_* tools: search, read and draft email; humans review drafts. "

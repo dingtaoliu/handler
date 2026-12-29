@@ -107,6 +107,7 @@ from .tenancy.routing import TenantApp
 from .tenancy.registry import Tenant, TenantRegistry
 from .tenancy.run_gate import DEFAULT_MAX_RUNS, DEFAULT_PLAN_CAPS, RunGate, parse_plan_caps
 from .tools.automation import AutomationTools
+from .tools.calculate import CalculateTools
 from .tools.notify import NotifyTools
 from .tools.threads import ThreadTools
 from .types import Event, Lane, ThreadSpec
@@ -1066,7 +1067,7 @@ async def _build_tenant_context(args, env, *, host, base_path, instance_name, re
         from .tools.task_outcomes import TaskOutcomeTools
         for provider in (memory_tools, ThreadTools(store, bus), ApprovalContinuationTools(store),
                          TaskOutcomeTools(store), NotifyTools(store, bus, notifier=notifier),
-                         QuestionTools(questions)):
+                         QuestionTools(questions), CalculateTools()):
             gateway.register(provider)
         # Registered on every plan: each run's tool view and every call follow the
         # live plan (GrantPolicy.excluded), so an upgrade or downgrade needs no restart.
