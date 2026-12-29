@@ -13,6 +13,15 @@ This section applies to everyone who works on Hephaestus or Handler: the owner, 
 
 `AGENTS.md` is the only instruction file, at the repo root and in any folder that needs its own notes. Every `CLAUDE.md` contains only `@AGENTS.md`, so Claude Code loads the same text that Codex reads. Put new instructions in `AGENTS.md`, never only in `CLAUDE.md`. Edit this workflow section only in `hephaestus/AGENTS.md`, then copy it to handler with `ops/orchestrator/bin/orchestrator sync-workflow`. `sync-workflow --check` reports drift, and `orchestrator status` warns when the copies on `origin/main` differ.
 
+### Skills
+
+Skills live in `.agents/skills/<name>/SKILL.md` in each repo, where Codex looks. `.claude/skills` is a committed symlink to `../.agents/skills`, so Claude Code loads the same files. Add or edit skills only under `.agents/skills/`.
+
+- **Frontmatter:** only `name` and `description`, and the description says when to use the skill.
+- **Body:** don't name a tool that only one agent has.
+- **Rules stay in their doc:** a skill holds a workflow and points at the doc that owns the rules (for example, `ui-ux` points at the repo's UI guide) instead of copying them.
+- **Retired skills** move to `docs/archive/skills/` in hephaestus.
+
 ### Board
 
 Track all development work for Hephaestus and Handler in [Crontal V1](https://github.com/users/dingtaoliu/projects/3), the private GitHub Project `3` under `dingtaoliu`. The project is linked to `dingtaoliu/hephaestus` and `dingtaoliu/handler`.
