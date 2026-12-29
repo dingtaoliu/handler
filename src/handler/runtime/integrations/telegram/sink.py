@@ -12,7 +12,8 @@
   prompts, so a decision made in the web app shows in Telegram.
 - Per-instance bots deliver `notification.created` (the `notify` tool, automations,
   question notices) to each recipient's private chat. A reply covers notifications
-  from a recipient's own Telegram thread. The shared Crontal bot sends chat replies.
+  from a recipient's own Telegram thread. The shared Crontal bot only
+  delivers notifications back to their originating Telegram chat.
   A question notice comes with the question's buttons when the recipient may answer
   it (approvals raise no notification, so those on other threads stay in the web app).
 
@@ -104,11 +105,14 @@ class TelegramSink:
                 return True
             # A decision resumed a thread: its Telegram prompts may need closing.
             return any(item.get("type") in DECISION_EVENTS for item in trigger)
-        return event.type == NOTIFICATION_CREATED and self.service.shared is None
+        if event.type != NOTIFICATION_CREATED:
+            return False
+        if self.service.shared is None:
+            return True
+        origin = THREAD_KEY.match(str(event.data.get("origin_thread_key") or ""))
+        return origin is not None and (config is None or origin["user"] in config.users.values())
 
     async def deliver(self, payload: dict[str, Any]) -> None:
-        if payload.get("type") == NOTIFICATION_CREATED and self.service.shared is not None:
-            return  # Quietly complete notification deliveries queued before this release.
         config = await self.service.load_config()
         if not self.service.active(config):
             return  # switched off since it was queued: nothing to send
@@ -124,15 +128,18 @@ class TelegramSink:
     def _buttons(self) -> bool:
         return self.service.gateway is not None and self.service.questions is not None
 
+    async def _linked_chat(self, chat_id: str, user_id: str, config: Any) -> bool:
+        chat = await self.service.store.get_chat(chat_id)
+        return (chat is not None and chat.user_id == user_id
+                and config.users.get(chat.telegram_user_id) == user_id)
+
     async def _reply(self, payload: dict[str, Any], config: Any) -> None:
         data = payload["data"]
         match = THREAD_KEY.match(str(data.get("thread_key") or ""))
         if match is None or not from_telegram(data.get("trigger") or []):
             return
         user_id, chat_id = match["user"], match["chat"]
-        chat = await self.service.store.get_chat(chat_id)
-        if (chat is None or chat.user_id != user_id
-                or config.users.get(chat.telegram_user_id) != user_id):
+        if not await self._linked_chat(chat_id, user_id, config):
             return  # the chat is no longer this user's (mapping changed)
         self.service.stop_typing(chat_id)
         buttons = self._buttons()
@@ -167,13 +174,19 @@ class TelegramSink:
 
     async def _notification(self, payload: dict[str, Any], config: Any) -> None:
         data = payload["data"]
+        message = str(data.get("message") or "")
+        if self.service.shared is not None:
+            origin = THREAD_KEY.match(str(data.get("origin_thread_key") or ""))
+            if origin and await self._linked_chat(origin["chat"], origin["user"], config):
+                await self.service.send_markdown(origin["chat"], message, delivery_key=payload["key"])
+            return
+
         recipients = data.get("recipients")
         mapped = list(dict.fromkeys(config.users.values()))
         users = mapped if recipients == "all" else [
             u for u in dict.fromkeys(recipients or []) if u in mapped]
         own = THREAD_KEY.match(str(data.get("thread_key") or ""))
         title = data.get("thread_title")
-        message = str(data.get("message") or "")
         text = "**Notification**" + (f" ({title})" if title else "") + "\n\n" + message
         questions = await self._pending_questions(data)
         for user_id in users:

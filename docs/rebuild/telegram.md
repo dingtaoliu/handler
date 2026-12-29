@@ -358,7 +358,9 @@ on plans without the console (plan_guard.py).
 ### Notifications and replies
 
 The shared bot sends replies, approval prompts, and questions for Telegram
-conversations. Workspace notifications stay in Crontal. The sink uses the tenant's
+conversations. Automation results return to the Telegram chat that requested them
+while it remains linked to the same user. Other workspace notifications stay in
+Crontal. The sink uses the tenant's
 links to find the recipient, and refreshes the mapping on link, unlink, and delivery.
 
 ### Disconnecting

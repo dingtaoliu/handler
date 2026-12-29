@@ -1,4 +1,7 @@
 """Outbound: replies to Telegram chats, splitting, formatting, notifications."""
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 import httpx
 import pytest
 
@@ -204,6 +207,37 @@ async def test_blocked_bot_dead_letters_at_once(ready):
 
 
 # ── notifications ───────────────────────────────────────────────────────────
+
+async def test_shared_bot_delivers_only_to_linked_telegram_origin_once(ready):
+    links = [SimpleNamespace(telegram_user_id=DANNY_TG, user_id="danny")]
+    ready.service.shared = SimpleNamespace(
+        bot_key="bot", links=SimpleNamespace(for_tenant=AsyncMock(return_value=links)))
+    sink = TelegramSink(ready.service)
+    await ready.service.load_config()
+    for origin in (None, "chat:danny:wecom-123", "chat:other:tg-111"):
+        skipped = notification(key="ntf_skip")
+        if origin:
+            skipped.data["origin_thread_key"] = origin
+        assert not sink.accepts(skipped)
+        await sink.deliver(skipped.payload())
+    assert not ready.fake.sent
+
+    event = notification(recipients="all")
+    event.data["origin_thread_key"] = KEY
+    assert sink.accepts(event)
+    await sink.deliver(event.payload())
+    await sink.deliver(event.payload())
+    sent, = ready.fake.sent
+    assert sent["chat_id"] == str(DANNY_TG)
+    assert sent["text"] == "Report ready"
+
+    queued = notification(key="ntf_2")
+    queued.data["origin_thread_key"] = KEY
+    assert sink.accepts(queued)
+    links.clear()
+    await sink.deliver(queued.payload())
+    assert ready.fake.sent == [sent]
+
 
 async def test_notifications_reach_mapped_users_with_a_known_chat(ready):
     sink = TelegramSink(ready.service)
