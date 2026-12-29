@@ -1064,9 +1064,8 @@ async def _build_tenant_context(args, env, *, host, base_path, instance_name, re
                           emit_event=emit_event)
         questions = QuestionService(store, emit_event=emit_event, notifier=notifier)
         from .tools.approvals import ApprovalContinuationTools
-        from .tools.task_outcomes import TaskOutcomeTools
         for provider in (memory_tools, ThreadTools(store, bus), ApprovalContinuationTools(store),
-                         TaskOutcomeTools(store), NotifyTools(store, bus, notifier=notifier),
+                         NotifyTools(store, bus, notifier=notifier),
                          QuestionTools(questions), CalculateTools()):
             gateway.register(provider)
         # Registered on every plan: each run's tool view and every call follow the

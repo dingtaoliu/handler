@@ -19,6 +19,7 @@ from ..types import (
     AuditEntry,
     Decision,
     Event,
+    Risk,
     utcnow,
 )
 from .base import Policy, ToolProvider, ToolResult, ToolSpec
@@ -148,13 +149,17 @@ class Gateway:
         return result
 
     async def _capture(self, ctx: RunContext, tool: str, args: dict, result: ToolResult) -> None:
-        status = "error" if result.is_error else "ok"
-        if isinstance(result.content, dict) and result.content.get("status") == "pending_approval":
-            status = "pending"
+        """Record a write call's outcome for the derived task status (task_outcomes.py).
+        Reads, unknown tools, schema-invalid calls and parked approvals are skipped."""
+        spec = self._tools.get(tool)
+        if (spec is None or spec.risk == Risk.READ
+                or _validation_error(spec.input_schema, args)
+                or (isinstance(result.content, dict)
+                    and result.content.get("status") == "pending_approval")):
+            return
         try:
-            result.receipt_id = await capture_receipt(self._store, ctx, tool, args, status, result.content)
-            if result.receipt_id and isinstance(result.content, dict):
-                result.content = {**result.content, "handler_receipt_id": result.receipt_id}
+            result.receipt_id = await capture_receipt(
+                self._store, ctx, tool, args, "error" if result.is_error else "ok")
         except Exception:
             # Business actions may already have run. Do not turn a reporting
             # failure into a retryable action error (and duplicate its effects).

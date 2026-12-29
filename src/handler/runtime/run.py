@@ -47,7 +47,7 @@ from .observability.recorder import RawSink, StepRecorder
 from .settings import EfficiencySettings, HarnessNotAllowed, SettingsService, check_harness
 from .sinks import RUN_FINISHED, DomainEvent
 from .tasks import publish_task
-from .task_outcomes import bind_run_task, finish_task_run
+from .task_outcomes import bind_run_task
 from .store.base import Store
 from .uploads import UploadedFile, UploadStore
 from .types import (
@@ -836,10 +836,6 @@ class RunExecutor:
             )
             if not ok:
                 raise LeaseLost(thread.key)
-            try:
-                await finish_task_run(self.store, run)
-            except Exception:
-                logger.exception("could not record task outcome after completed run")
             logger.info("run completed", extra={"cost_usd": cost, "output_tokens": usage.output_tokens})
             self._publish(thread.key, run.id, "run_finished",
                           {"status": "completed", "text": final_text, "cost_usd": cost,
@@ -1259,10 +1255,6 @@ class RunExecutor:
         # notified; a chat shows the error inline (run_finished, last_error).
         failed = await self.store.fail(lease, run.error, retry_in, run_id=run.id,
                                        event_ids=run.trigger_event_ids)
-        try:
-            await finish_task_run(self.store, run)
-        except Exception:
-            logger.exception("could not record failed task outcome")
         if retry_in is not None:
             logger.warning("run failed, will retry", extra={"error": run.error,
                                                             "retry_in": retry_in})
@@ -1343,7 +1335,7 @@ MEMORY_NUDGE_PROMPT = (
 MEMORY_NUDGE_TIMEOUT_SECONDS = 180.0
 MEMORY_WRITE_TOOLS = frozenset({"memory_save", "memory_rewrite"})
 # Calls that are not "work" for the reminder: memory itself and housekeeping.
-_NOT_WORK_TOOLS = frozenset({"thread_set_title", "task_get_outcome", "ask_user"})
+_NOT_WORK_TOOLS = frozenset({"thread_set_title", "ask_user"})
 
 
 def _tool_basename(name: Any) -> str:

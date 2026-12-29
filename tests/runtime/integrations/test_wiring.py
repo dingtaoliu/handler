@@ -47,6 +47,9 @@ async def test_fake_integration_is_wired_only_where_enabled(tmp_path, monkeypatc
         # Tool into the gateway, sink into the outbox, thread type and provider collected.
         assert "alpha_ping" in {s.name for s in bss.state.gateway.specs()}
         assert "alpha_ping" not in {s.name for s in main.state.gateway.specs()}
+        main_tools = {s.name for s in main.state.gateway.specs()}
+        assert "ask_user" in main_tools  # derived task status: no outcome tools (#13)
+        assert not {"task_report_outcome", "task_get_outcome"} & main_tools
         assert "alpha.sink" in bss.state.outbox.sinks
         assert "alpha.sink" not in main.state.outbox.sinks
         assert set(bss.state.integrations.thread_types) == {"alpha"}
