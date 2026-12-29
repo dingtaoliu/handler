@@ -17,6 +17,7 @@ from typing import Any
 
 from fastapi import FastAPI
 
+from ..file_links import file_links_router
 from ..gateway.api import approvals_router, questions_router
 from ..integrations.registry import IntegrationRegistry, host_routers, route_group, route_keys
 from ..integrations.telegram.connections_api import telegram_connections_router
@@ -98,6 +99,9 @@ def create_routed_app(mcp: Any, integrations: IntegrationRegistry) -> FastAPI:
     app.include_router(telegram_connections_router(
         lambda: getattr(current_context().parts, "telegram", None), auth))
     app.include_router(ui_manifest_router(part("integrations"), auth))
+    # Shared-file download links (file_links.py): `/f/<token>` needs no sign-in.
+    app.include_router(file_links_router(
+        lambda: getattr(current_context().parts, "file_links", None), auth))
 
     groups = RouteGroups()
     groups.add(EMAIL_INGEST, _added(app, email_ingest_router_for(value(EMAIL_INGEST))))

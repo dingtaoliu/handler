@@ -1,5 +1,19 @@
 # Handoff: handler rebuild
 
+## 2026-12-29 One-click download links for shared files (#11, not deployed)
+
+- Each shared file (`write_file` with visibility shared, `share_file`) gets a link
+  `<base>/f/<tenant>.<secret>` that opens without signing in: a page with a Download
+  button, then `/download`. It expires after 7 days by default
+  (`HANDLER_FILE_LINK_DAYS`, at most 90) and can be revoked in the Files tab. The
+  link appears in the tool receipt (`download_url`), the file block, `attachments`
+  and the Telegram document caption. See [generated-files.md](generated-files.md#download-links-11).
+- `<base>` is `HANDLER_FILE_LINK_BASE`, else the Crontal origin, else
+  `HANDLER_PUBLIC_URL`. Crontal's proxy for `/f/<token>` is dingtaoliu/hephaestus#73;
+  until it ships, set `HANDLER_FILE_LINK_BASE` to the Handler host's URL for working
+  links.
+- New per-tenant table `file_links`, created on first use (no migration).
+
 ## 2026-12-29 General `write_file`, `share_file` and file attachments (#7, not deployed)
 
 - One gateway `write_file` (txt, md, json, html, csv, xlsx, Markdown → PDF) and

@@ -15,7 +15,7 @@ from typing import Any
 from .limits import PlanLimits, upgrade_required
 
 _PANEL_ROUTES = re.compile(
-    r"^/(healthz|mcp(/.*)?|ingest/.*|api/("
+    r"^/(healthz|mcp(/.*)?|ingest/.*|f/[^/]+(/download)?|api/(file-links(/.*)?|"
     r"chat(/options)?|limits/inputs|threads(/.*)?|runs/.*|tasks(/.*)?|approvals(/.*)?"
     r"|questions(/.*)?|notifications(/.*)?|uploads(/.*)?|me|users(/[^/]+)?"
     r"|mailboxes(/.*)?|connections/google(/.*)?|connections/telegram(/.*)?))$")

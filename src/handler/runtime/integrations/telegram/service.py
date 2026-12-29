@@ -541,9 +541,9 @@ class TelegramService:
     async def send_attachments(self, chat_id: str, user_id: str,
                                attachments: list[dict[str, Any]], *,
                                delivery_key: str | None = None) -> int:
-        """Send a run's shared files as documents, after its reply text. A file
-        that is missing, too large or refused by Telegram gets a short note
-        pointing to the web app instead. Retryable failures raise TelegramError;
+        """Send a run's shared files as documents, after its reply text, each with
+        its download link as the caption. A file that is too large or refused by
+        Telegram gets its link instead (a missing one: a pointer to the web app). Retryable failures raise TelegramError;
         files already sent (or noted) are skipped on the retry."""
         from .api import FileTooLarge
         from .sink import web_pointer
@@ -558,6 +558,7 @@ class TelegramService:
             if delivery_key and await self.store.was_sent(delivery_key, part):
                 continue
             filename = str(attachment.get("filename") or "file")
+            url = str(attachment.get("url") or "")  # a one-click link (file_links.py)
             meta = data = None
             if self.artifacts is not None:
                 meta = await self.artifacts.get(file_id)
@@ -568,7 +569,8 @@ class TelegramService:
                 problem = "could not be attached"
             else:
                 try:
-                    await api.send_document(chat_id, meta.filename, data, meta.content_type)
+                    await api.send_document(chat_id, meta.filename, data, meta.content_type,
+                                            caption=f"Download link: {url}" if url else "")
                 except FileTooLarge:
                     problem = "is too large for Telegram"
                 except TelegramError as exc:
@@ -578,8 +580,9 @@ class TelegramService:
                     logger.warning("telegram refused a document", extra={
                         "tenant": self.tenant, "error": exc.description[:200]})
             if problem:
-                note = f"{filename} {problem}. " + web_pointer(
-                    self.web_url(), "Download it", self.app_name)
+                note = f"{filename} {problem}. " + (
+                    f"Download it here: {url}" if url and data is not None else web_pointer(
+                        self.web_url(), "Download it", self.app_name))
                 await api.send_message(chat_id, note)
             if delivery_key:
                 await self.store.mark_sent(delivery_key, part)

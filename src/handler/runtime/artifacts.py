@@ -1,4 +1,5 @@
-"""Immutable generated artifacts stored durably behind authenticated downloads."""
+"""Immutable generated artifacts stored durably behind authenticated downloads
+(and one-click links, file_links.py)."""
 from __future__ import annotations
 
 import json
@@ -12,6 +13,7 @@ from .types import Role
 from .uploads import UploadedFile, sanitize_filename
 
 _ID = re.compile(r"[0-9a-f]{32}")
+_LINK = re.compile(r"https?://[^\s/]+(/[^\s]*)?/f/[a-z][a-z0-9_]{0,31}\.[A-Za-z0-9_-]{43}")
 
 
 class ArtifactStore:
@@ -65,11 +67,16 @@ def artifact_block(output: Any) -> dict | None:
         if (isinstance(artifact, dict) and output.get("status") in SHARED_STATUSES
                 and _ID.fullmatch(str(artifact.get("id", "")))):
             size = artifact.get("size")
-            return {"type": "file", "file_id": artifact["id"],
-                    "filename": sanitize_filename(artifact.get("filename")),
-                    "content_type": str(artifact.get("content_type")
-                                        or "application/octet-stream"),
-                    "size": size if isinstance(size, int) else None}
+            block = {"type": "file", "file_id": artifact["id"],
+                     "filename": sanitize_filename(artifact.get("filename")),
+                     "content_type": str(artifact.get("content_type")
+                                         or "application/octet-stream"),
+                     "size": size if isinstance(size, int) else None}
+            url = output.get("download_url")
+            if isinstance(url, str) and _LINK.fullmatch(url):
+                block["url"] = url  # file_links.py: opens without signing in
+                block["expires_at"] = str(output.get("link_expires_at") or "") or None
+            return block
         for key in ("text", "content"):
             if key in output and (block := artifact_block(output[key])):
                 return block
@@ -86,7 +93,9 @@ def run_attachments(messages: list[Any] | None) -> list[dict]:
         for block in message.blocks:
             if block.get("type") == "file" and block.get("file_id") not in seen:
                 seen.add(block["file_id"])
-                found.append({"file_id": block["file_id"], "filename": block.get("filename"),
-                              "content_type": block.get("content_type"),
-                              "size": block.get("size")})
+                entry = {"file_id": block["file_id"], "filename": block.get("filename"),
+                         "content_type": block.get("content_type"), "size": block.get("size")}
+                if block.get("url"):  # a one-click download link (file_links.py)
+                    entry.update(url=block["url"], expires_at=block.get("expires_at"))
+                found.append(entry)
     return found

@@ -1084,9 +1084,16 @@ async def _build_tenant_context(args, env, *, host, base_path, instance_name, re
                       if args.file_store == "s3" else LocalFileStore(data_dir / "files"))
         from .artifacts import ArtifactStore
         from .tools.files import FileTools
+        from .file_links import FileLinks, link_base, link_days
         artifact_store = ArtifactStore(file_store)
+        file_links = FileLinks(
+            store, artifact_store, tenant=name,
+            base_url=link_base(env, _crontal_url_and_token(
+                args, env, integrations, legacy_crontal)[0]),
+            days=link_days(env))
         gateway.register(FileTools(
-            lambda key: config.workspaces_dir / thread_slug(key), artifact_store))
+            lambda key: config.workspaces_dir / thread_slug(key), artifact_store,
+            links=file_links))
         harnesses: dict = {}
         codex_allowed = allowed_harnesses is None or HarnessName.CODEX.value in allowed_harnesses
         if plan_limits is not None and not plan_limits.current.allow_codex:
@@ -1306,6 +1313,7 @@ async def _build_tenant_context(args, env, *, host, base_path, instance_name, re
                                     available_tools=lambda: {s.name for s in gateway.specs()},
                                     effective_tool_names=effective_tool_names,
                                     log_file=_log_file(args), artifact_store=artifact_store,
+                                    file_links=file_links,
                                     google=google, integrations=integrations,
                                     telegram=telegram,
                                     email_ingest=routes.get(EMAIL_INGEST))

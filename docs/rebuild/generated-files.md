@@ -80,5 +80,40 @@ run puts them in `attachments` on both finished signals:
   dingtaoliu/hephaestus#71).
 
 Channels: the Telegram sink sends each attachment with `sendDocument` after the
-reply text, once per delivery ([telegram.md](telegram.md)); email (`mail_send`)
-already attaches workspace files. Download links outside the apps are #11.
+reply text, once per delivery, with the file's download link as the caption; a file
+Telegram refuses or that is too large is sent as its link instead
+([telegram.md](telegram.md)). Email (`mail_send`) already attaches workspace files.
+
+## Download links (#11)
+
+Every shared file also gets a one-click link that works without signing in
+(`runtime/file_links.py`). The receipt carries `download_url` and
+`link_expires_at`; the file block and `attachments` carry `url` and `expires_at`.
+The tool descriptions tell the model to give only that exact link.
+
+- **URL:** `<base>/f/<tenant>.<secret>`. `<base>` is `HANDLER_FILE_LINK_BASE`, else
+  the tenant's Crontal origin (Crontal proxies `/f/<token>` to the Handler host,
+  dingtaoliu/hephaestus#73), else `HANDLER_PUBLIC_URL`. No base: no link, and the
+  receipt says so. The secret is 32 random bytes; the tenant prefix lets the host
+  front (`tenancy/host.py`, `TenantHost._route`) route an unauthenticated request.
+  It is the tenant's name, so a link shows which workspace it came from.
+- **Storage:** table `file_links` in the tenant's store, created on first use
+  (`token_hash` = SHA-256 of the whole token, `id`, `file_id`, `filename`,
+  `created_by`, `thread_key`, `created_at`, `expires_at`, `revoked_at`,
+  `download_count`, `last_downloaded_at`). The token itself is never stored. A
+  sleeping registry tenant is woken only by a token whose hash is on file.
+- **Expiry:** `HANDLER_FILE_LINK_DAYS` per tenant (default 7, clamped to 1–90, so a
+  link never outlives the 90-day retention). Revoke: `POST
+  /api/file-links/<id>/revoke` (the creator or an admin); `GET /api/file-links`
+  lists the caller's links (an admin: all). The web app's Files tab lists them under
+  "Shared links" with a Revoke button.
+- **Routes:** `GET /f/<token>` is a small page (name, size, expiry, Download), so
+  a chat app's link preview doesn't download the file; `GET /f/<token>/download`
+  serves the bytes with `Content-Disposition: attachment`, `X-Content-Type-Options:
+  nosniff`, `Cache-Control: private, no-store`, `Referrer-Policy: no-referrer`,
+  `X-Robots-Tag: noindex`. Expired, revoked, unknown, or wrong-tenant tokens all get
+  the same 404 page. Both are allowed on plans without the console.
+- **Audit:** each download increments `download_count` and adds an audit entry
+  (`tool=file_link`, `action=file.download`, link id, file id, IP from the first
+  `X-Forwarded-For` hop, user agent). Page views and downloads are rate-limited
+  to 30 per minute per client IP, per process.

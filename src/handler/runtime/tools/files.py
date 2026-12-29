@@ -56,7 +56,9 @@ WRITE_DESCRIPTION = (
     "visibility 'private' (default) keeps the file in the workspace only; 'shared' "
     "also delivers it to the user as an attachment of your reply in every channel "
     "(web, Telegram, ...). Share only what the user should receive. Returns a compact "
-    "receipt. Do not invent download links.")
+    "receipt; a shared file's receipt has `download_url`, a link anyone can open without "
+    "signing in until `link_expires_at`. To give the user a link, use exactly that "
+    "`download_url`; never build or guess a link yourself.")
 
 
 def content_type_for(path: Path) -> str:
@@ -69,9 +71,11 @@ def content_type_for(path: Path) -> str:
 
 
 class FileTools:
-    def __init__(self, workspace_for: Callable[[str], Path], artifacts: ArtifactStore):
+    def __init__(self, workspace_for: Callable[[str], Path], artifacts: ArtifactStore,
+                 links: Any = None):
         self.workspace_for = workspace_for
         self.artifacts = artifacts
+        self.links = links  # FileLinks: a one-click download link per shared file
 
     async def _share(self, ctx: RunContext, workspace: Path, receipt: dict[str, Any]
                      ) -> ToolResult:
@@ -91,6 +95,18 @@ class FileTools:
                 "Storing the shared copy failed. The file remains in the workspace; retry "
                 "with share_file."}, is_error=True)
         receipt.update(status="shared", artifact=artifact.public())
+        link = None
+        if self.links is not None:
+            try:
+                link = await self.links.create(artifact.id, artifact.filename, owner,
+                                               ctx.thread_key)
+            except Exception:
+                logger.exception("Could not create a download link")
+        if link:
+            receipt.update(download_url=link["url"], link_expires_at=link["expires_at"])
+        else:
+            receipt["note"] = ("No download link is available; the file is attached to "
+                               "your reply. Do not write a link for it.")
         return ToolResult(receipt)
 
     async def _write(self, ctx: RunContext, args: dict) -> ToolResult:
@@ -146,7 +162,9 @@ class FileTools:
             ToolSpec("share_file", "file.share", Risk.WRITE_INTERNAL,
                 "Deliver an existing workspace file (e.g. a downloaded PO or a file you "
                 "wrote privately) to the user as an attachment of your reply in every "
-                f"channel. At most {MAX_SHARE_BYTES // (1024 * 1024)} MB. Returns a receipt.",
+                f"channel. At most {MAX_SHARE_BYTES // (1024 * 1024)} MB. Returns a receipt "
+                "with `download_url` (a link that works without signing in, until "
+                "`link_expires_at`); give the user only that exact link, never one you build.",
                 {"type": "object", "properties": {"path": {"type": "string"}},
                  "required": ["path"], "additionalProperties": False}, self._share_existing),
         ]

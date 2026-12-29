@@ -44,6 +44,8 @@ const API = {
     tools: "/api/tools",
     uploads: "/api/uploads",
     upload: (id) => `/api/uploads/${enc(id)}`,
+    fileLinks: "/api/file-links",
+    fileLinkRevoke: (id) => `/api/file-links/${enc(id)}/revoke`,
     logs: (p) => "/api/logs?" + new URLSearchParams(p),
     connections: "/api/connections",
     users: "/api/users",
@@ -1495,6 +1497,20 @@ async function loadFiles() {
             <td><div class="inline-actions"><button class="btn-small" data-action="file-dl" data-id="${esc(f.id)}" data-name="${esc(f.filename)}">Download</button>
             <button class="btn-small btn-danger" data-action="file-del" data-id="${esc(f.id)}" data-name="${esc(f.filename)}">Delete</button></div></td></tr>`).join("") + "</tbody></table></div>" : empty("No uploaded files");
 }
+async function loadFileLinks() {
+    const links = await apiOpt(API.fileLinks, null);
+    const box = $("file-links-content");
+    if (links === null) { box.innerHTML = empty("Links API not available"); return; }
+    const state = (l) => l.revoked_at ? "revoked" : l.active ? "active" : "expired";
+    box.innerHTML = links.length ? `<div class="table-wrap"><table class="data-table"><thead><tr><th>File</th><th>Shared by</th><th>Created</th><th>Expires</th><th>Downloads</th><th>Status</th><th></th></tr></thead><tbody>` +
+        links.map((l) => `<tr><td>${esc(l.filename || l.file_id)}</td><td>${esc(l.created_by)}</td><td>${esc(fmtTime(l.created_at))}</td><td>${esc(fmtTime(l.expires_at))}</td>
+            <td>${fmtNum(l.download_count)}${l.last_downloaded_at ? `<div class="muted">${esc(fmtTime(l.last_downloaded_at))}</div>` : ""}</td><td>${state(l)}</td>
+            <td>${l.active ? `<button class="btn-small btn-danger" data-action="file-link-revoke" data-id="${esc(l.id)}" data-name="${esc(l.filename)}">Revoke link</button>` : ""}</td></tr>`).join("") + "</tbody></table></div>" : empty("No shared links");
+}
+actions["file-link-revoke"] = async (el) => {
+    if (!await confirmDialog(`Revoke the link to ${el.dataset.name}? It stops working for everyone.`)) return;
+    await api(API.fileLinkRevoke(el.dataset.id), {method: "POST"}); toast("Link revoked"); await loadFileLinks();
+};
 actions["file-dl"] = async (el) => download(await fetchBlob(API.upload(el.dataset.id)), el.dataset.name);
 actions["file-del"] = async (el) => {
     if (!await confirmDialog(`Delete ${el.dataset.name}?`)) return;
@@ -1508,8 +1524,8 @@ $("files-input").addEventListener("change", async (e) => {
     try { await uploadFiles(files); toast("Uploaded"); await loadFiles(); }
     catch (err) { $("files-err").textContent = err.message; }
 });
-$("files-refresh").addEventListener("click", () => loadFiles().catch(fail));
-loaders.files = loadFiles;
+$("files-refresh").addEventListener("click", () => Promise.all([loadFiles(), loadFileLinks()]).catch(fail));
+loaders.files = () => Promise.all([loadFiles(), loadFileLinks()]);
 
 // ─── Logs (admin) ────────────────────────────────────────────────────────────
 async function loadLogs() {

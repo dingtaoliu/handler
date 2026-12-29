@@ -14,6 +14,8 @@ which tenant's context it is served with (tenancy/routing.py `serving`):
 - Unauthenticated public routes resolve the tenant from the hint only and never
   touch its data: health (answered here on the registry host), the app shell and
   sign-in pages (served with no context).
+- Download links (`/f/<tenant>.<secret>`, file_links.py) name their tenant in the
+  token; the link itself is the credential (its hash on file wakes the tenant).
 
 `TenantHost` is the registry host's front: it also decides who may cause a context
 to be built (only a credential that checks out), keeps email a tenant cannot take
@@ -42,6 +44,8 @@ from psycopg.errors import UndefinedTable
 from starlette._utils import get_route_path
 from starlette.responses import JSONResponse
 
+from ..file_links import LINK_PATH, expired_page
+from ..file_links import token_hash as file_token_hash
 from ..gateway.google_oauth import CALLBACK_PATH
 from ..gateway.secret_box import SecretBox
 from ..context import reset_current_tenant, set_current_tenant
@@ -98,6 +102,12 @@ def _carries_credential(scope) -> bool:
 
 def _is_public_page(path: str) -> bool:
     return path in ("/", "/app", "/app/", "/login") or path.startswith("/app/static/")
+
+
+def _file_link(scope) -> str | None:
+    """The token of a download-link request (`/f/<token>[/download]`), else None."""
+    match = LINK_PATH.match(get_route_path(scope))
+    return match.group(1) if match else None
 
 
 def _is_mcp(scope) -> bool:
@@ -201,6 +211,11 @@ class TenantHost:
             return
         name, child = self._route(scope)
         slot = self._slots.get(name) if name else None  # never a query: see load()
+        if _file_link(child) is not None and (slot is None or not slot.tenant.enabled
+                                              or self._closing):
+            # A download link looks the same whatever is wrong with it.
+            await expired_page()(scope, receive, send)
+            return
         if slot is None:
             await self._refuse(scope, receive, send, 404, "instance not found")
             return
@@ -271,6 +286,10 @@ class TenantHost:
     @staticmethod
     def _route(scope) -> tuple[str | None, dict]:
         path = get_route_path(scope)
+        link = LINK_PATH.match(path)
+        if link:
+            # `/f/<tenant>.<secret>`: the token names its tenant (file_links.py).
+            return link.group(2), scope
         match = _INSTANCE_PATH.match(path)
         if match:
             root = scope.get("root_path", "")
@@ -303,6 +322,13 @@ class TenantHost:
             raise _Answered
         if scope["type"] == "http" and scope["method"] in ("GET", "HEAD") and _is_public_page(path):
             await serve_public(self.services.app, slot.tenant.name, scope, receive, send)
+            raise _Answered
+        if (token := _file_link(scope)) is not None:
+            # A download link is its own credential: on file in the tenant's table.
+            if scope["type"] == "http" and scope["method"] == "GET" and await self._on_file(
+                    slot, "file_links", "token_hash", file_token_hash(token)):
+                return receive
+            await expired_page()(scope, receive, send)
             raise _Answered
         headers = _headers(scope)
         secrets = self.registry.unseal(slot.tenant)
@@ -632,6 +658,9 @@ class EnvRouter:
             return
         name, child = TenantHost._route(scope)
         if name is None or self.tenants.get(name) is None:
+            if _file_link(child) is not None:
+                await expired_page()(scope, receive, send)
+                return
             await TenantHost._refuse(scope, receive, send, 404, "instance not found")
             return
         if self.mcp is not None and _is_mcp(child):
