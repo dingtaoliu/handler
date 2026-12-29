@@ -24,7 +24,7 @@ def automation_dashboard_router(store: AutomationStore, auth: Authenticator, set
 
     @router.get("/api/automations/dashboard")
     async def dashboard(days: int | None = Query(None, ge=1, le=3650),
-                        _: Principal = Depends(auth.require_principal)) -> dict:
+                        principal: Principal = Depends(auth.require_principal)) -> dict:
         now = utcnow()
         since = now - timedelta(days=days) if days is not None else None
         metrics = {row["thread_key"]: row for row in await store.automation_metrics(since)}
@@ -59,11 +59,37 @@ def automation_dashboard_router(store: AutomationStore, auth: Authenticator, set
                 "effective_model": None, "harness": usage.get("thread_harness"),
                 "metrics": _metrics(usage),
             })
+        for row in rows:
+            row["trigger"] = "schedule"
+        if principal.user_id:
+            owner = principal.user_id
+            rules = await store._thread_query(
+                "SELECT * FROM event_rules WHERE owner_id=? AND kind <> 'chat.message'", (owner,)
+            )
+            live = {rule["id"]: rule for rule in rules}
+            usage_by_rule = {row["thread_key"]: row for row in
+                             await store.automation_metrics(since, event_owner=owner)}
+            for key in sorted(live.keys() | usage_by_rule.keys()):
+                rule = live.get(key)
+                usage = usage_by_rule.get(key, {})
+                rows.append({
+                    "id": key, "trigger": "event", "thread_key": None,
+                    "name": rule["prompt"] if rule else None,
+                    "prompt": rule["prompt"] if rule else None,
+                    "source": rule["source"] if rule else None,
+                    "kind": rule["kind"] if rule else None,
+                    "enabled": bool(rule and rule["enabled"]), "deleted": rule is None,
+                    "schedule": None, "timezone": None, "one_shot": False,
+                    "next_run_at": None, "last_fired_at": usage.get("last_run_at"),
+                    "created_at": None, "effective_model": usage.get("last_run_model"),
+                    "harness": usage.get("thread_harness"), "metrics": _metrics(usage),
+                })
         rows.sort(key=lambda row: (-row["metrics"]["known_cost_usd"], row["name"] or row["id"]))
         totals = {field: sum(row["metrics"][field] for row in rows) for field in COUNT_FIELDS}
         totals["known_cost_usd"] = sum(row["metrics"]["known_cost_usd"] for row in rows)
-        totals.update(automations=len(schedules), enabled=sum(s.enabled for s in schedules),
-                      deleted=len(rows) - len(schedules))
+        totals.update(automations=sum(not row["deleted"] for row in rows),
+                      enabled=sum(row["enabled"] for row in rows),
+                      deleted=sum(row["deleted"] for row in rows))
         return {"items": rows, "totals": totals, "since": since, "as_of": now,
                 "cost_basis": "recorded_run_totals_with_request_ledger_fallback",
                 "currency": "USD"}

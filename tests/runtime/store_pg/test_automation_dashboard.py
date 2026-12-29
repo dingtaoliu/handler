@@ -52,3 +52,51 @@ async def test_dashboard_paused_never_run_deleted_defaults_and_auth(domain_store
         assert recent['totals']['runs']==0
         assert len(recent['items'])==2  # both current schedules remain, even without recent runs
         assert recent['since']
+
+
+async def test_rule_history_across_threads_periods_and_deletion(domain_store, clock, monkeypatch):
+    from handler.runtime.types import Event, Lane, Run, RunStatus, ThreadSpec, ThreadType
+    from handler.runtime.web.event_rules import event_rules_router
+
+    store = domain_store
+    monkeypatch.setattr("handler.runtime.web.automation_dashboard.utcnow", clock)
+    for uid in ("17", "18"):
+        await store.create_user(User(uid, "Member " + uid, "member"))
+    auth = Authenticator(store, admin_key="test")
+    app = FastAPI()
+    app.include_router(event_rules_router(store, auth))
+    app.include_router(automation_dashboard_router(store, auth, SettingsService(store)))
+    headers = {"Authorization": "Bearer test", "X-Handler-User": "17"}
+    url = "/api/automations/dashboard"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                 base_url="http://test", headers=headers) as client:
+        rule = (await client.post("/api/event-rules", json={
+            "source": "email", "kind": "email.received", "enabled": True,
+            "action": {"type": "session", "prompt": "Summarize"},
+        })).json()
+        await client.put("/api/event-rules/managed-email/email", json={"enabled": True})
+        assert (await client.get(url)).json()["items"][0]["metrics"]["runs"] == 0
+        for i in range(2):
+            clock.advance(2 * 86400)
+            key = "email:17:inbox"
+            event = Event(type="email.received", source="email", user_id="17", payload={},
+                          idempotency_key=f"mail:{i}", thread_key=key, received_at=clock())
+            await store.put(event, ThreadSpec(key, ThreadType.EMAIL, Lane.BACKGROUND, "17"))
+            lease, = await store.claim("worker", Lane.BACKGROUND, 5, 60)
+            child, = await store.pending_events(lease.thread_key)
+            run = Run(f"run{i}", lease.thread_key, lease.version, [child.id], RunStatus.RUNNING,
+                      "openai_agents", "test-model", started_at=clock())
+            await store.create_run(lease, run)
+            run.status = RunStatus.COMPLETED
+            run.finished_at = clock()
+            run.cost_usd = 0.25
+            await store.finish_run(lease, run)
+            await store.complete(lease, run.id, [child.id])
+        assert (await client.get(url + "?days=1")).json()["totals"]["runs"] == 1
+        assert (await client.get(url, headers={"X-Handler-User": "18"})).json()["items"] == []
+        assert (await client.delete("/api/event-rules/" + rule["id"])).is_success
+        data = (await client.get(url)).json()
+        row, = data["items"]
+        assert row["id"] == rule["id"] and row["deleted"] and row["trigger"] == "event"
+        assert row["metrics"]["runs"] == 2 and data["totals"]["known_cost_usd"] == 0.5
+        assert (await client.get(url, headers={"X-Handler-User": "18"})).json()["items"] == []

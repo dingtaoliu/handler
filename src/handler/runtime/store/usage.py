@@ -111,14 +111,36 @@ class UsageMixin:
         rows = await self._usage_query("SELECT * FROM tool_call_usage WHERE run_id=:run_id AND tool_call_id=:tool_call_id", {"run_id": run_id, "tool_call_id": tool_call_id}, fetch=True)
         return _decode(ToolCallUsage, rows[0]) if rows else None
 
-    async def automation_metrics(self, since: datetime | None = None) -> list[dict[str, Any]]:
+    async def automation_metrics(self, since: datetime | None = None, *, event_owner: str | None = None) -> list[dict[str, Any]]:
         """Aggregate every recorded run in SQL; never cap/scan a thread history.
 
         Finished run totals include legacy usage. Only fall back to request-ledger
         costs when a run has no total; adding both would double count spending.
         """
         params = {}
+        join = ""
+        group_key = "r.thread_key"
         where = "t.type='automation'"
+        if event_owner is not None:
+            # Each launch has a dedicated thread. Attribute retries to that same
+            # rule even after deletion, without joining mutable rule definitions.
+            params["owner"] = event_owner
+            rule = ("e.payload->'_action'->>'rule_id'" if self._usage_pg
+                    else "json_extract(e.payload, '$._action.rule_id')")
+            source_key = ("e.payload->'_action'->>'source_key'" if self._usage_pg
+                          else "json_extract(e.payload, '$._action.source_key')")
+            join = f"""
+                JOIN (
+                    SELECT DISTINCT e.thread_key, {rule} AS rule_id
+                    FROM events e
+                    WHERE e.user_id=:owner AND e.source='automation'
+                      AND e.type IN ('mail.received','email.received','crontal.notification')
+                      AND {rule} IS NOT NULL
+                      AND e.idempotency_key = 'action:' || ({rule}) || ':' || ({source_key})
+                ) action ON action.thread_key=t.key
+            """
+            where = "t.owner_user_id=:owner"
+            group_key = "action.rule_id"
         if since is not None:
             where += " AND r.started_at>=:since"
             params["since"] = since if self._usage_pg else since.astimezone(timezone.utc).isoformat(timespec="microseconds")
@@ -129,8 +151,8 @@ class UsageMixin:
 
         query = f"""
         WITH selected_runs AS (
-            SELECT r.*, t.harness AS thread_harness, t.model AS thread_model
-            FROM runs r JOIN threads t ON t.key=r.thread_key WHERE {where}
+            SELECT r.*, {group_key} AS metric_key, t.harness AS thread_harness, t.model AS thread_model
+            FROM runs r JOIN threads t ON t.key=r.thread_key {join} WHERE {where}
         ), requests AS (
             SELECT u.run_id, COUNT(*) AS requests, SUM(u.cost_usd) AS cost,
                    SUM(CASE WHEN u.cost_usd IS NULL THEN 1 ELSE 0 END) AS unpriced,
@@ -139,10 +161,10 @@ class UsageMixin:
             FROM usage_records u JOIN selected_runs r ON r.id=u.run_id
             WHERE u.record_kind='model_request' GROUP BY u.run_id
         ), ranked AS (
-            SELECT r.*, ROW_NUMBER() OVER (PARTITION BY thread_key ORDER BY started_at DESC, id DESC) AS position
+            SELECT r.*, ROW_NUMBER() OVER (PARTITION BY metric_key ORDER BY started_at DESC, id DESC) AS position
             FROM selected_runs r
         ), totals AS (
-            SELECT r.thread_key, COUNT(*) AS runs,
+            SELECT r.metric_key AS thread_key, COUNT(*) AS runs,
                 SUM(CASE WHEN r.status='completed' THEN 1 ELSE 0 END) AS completed,
                 SUM(CASE WHEN r.status IN ('failed','abandoned') THEN 1 ELSE 0 END) AS failed,
                 SUM(CASE WHEN r.status='running' THEN 1 ELSE 0 END) AS running,
@@ -153,11 +175,11 @@ class UsageMixin:
                 SUM(CASE WHEN r.status='running' THEN COALESCE(q.input_tokens,0) ELSE {tokens('r', 'input_tokens')} END) AS input_tokens,
                 SUM(CASE WHEN r.status='running' THEN COALESCE(q.output_tokens,0) ELSE {tokens('r', 'output_tokens')} END) AS output_tokens,
                 MIN(r.started_at) AS first_run_at, MAX(r.started_at) AS last_run_at
-            FROM selected_runs r LEFT JOIN requests q ON q.run_id=r.id GROUP BY r.thread_key
+            FROM selected_runs r LEFT JOIN requests q ON q.run_id=r.id GROUP BY r.metric_key
         )
         SELECT a.*, r.status AS last_run_status, r.model AS last_run_model,
                r.finished_at AS last_finished_at, r.thread_harness, r.thread_model
-        FROM totals a JOIN ranked r ON a.thread_key=r.thread_key AND r.position=1
+        FROM totals a JOIN ranked r ON a.thread_key=r.metric_key AND r.position=1
         ORDER BY a.known_cost_usd DESC, a.thread_key
         """
         rows = await self._usage_query(query, params, fetch=True)
