@@ -20,6 +20,11 @@ from .config import Mailbox, mailbox_from_row
 
 POLL_KIND = "mailbox.poll"  # the host timer kind (one row per enabled mailbox)
 
+# Columns added to mail tables after they shipped: (table, column, declaration).
+ADDED_COLUMNS = [("mail_accounts", "error_notified_at", "TEXT")]
+PG_ADDED = "\n".join(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {declaration};"
+                     for table, column, declaration in ADDED_COLUMNS)
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS mail_accounts (
     id TEXT PRIMARY KEY,
@@ -29,6 +34,7 @@ CREATE TABLE IF NOT EXISTS mail_accounts (
     last_sync_at TEXT,
     last_error TEXT,
     last_error_at TEXT,
+    error_notified_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -193,9 +199,9 @@ class MailStore:
             if self._ready:
                 return
             if self._kind == "sqlite":
-                await self._store._call(lambda db: db.executescript(SCHEMA))
+                await self._store._call(_sqlite_schema)
             else:
-                await self._store._apply_schema("mailbox", [SCHEMA])
+                await self._store._apply_schema("mailbox", [SCHEMA, PG_ADDED])
             self._ready = True
 
     async def _query(self, query: str, params: tuple = ()) -> list[dict[str, Any]]:
@@ -340,10 +346,17 @@ class MailStore:
                 (status, error[:1000], now, mailbox_id))
         else:
             await self._execute(
-                "UPDATE mail_accounts SET status=?, last_error=NULL, "
+                "UPDATE mail_accounts SET status=?, last_error=NULL, error_notified_at=NULL, "
                 "last_sync_at=CASE WHEN ? THEN ? ELSE last_sync_at END WHERE id=?",
                 (status, 1 if synced else 0, now, mailbox_id) if self._kind == "sqlite"
                 else (status, synced, now, mailbox_id))
+
+    async def claim_error_notice(self, mailbox_id: str) -> bool:
+        """Mark this error episode as notified; False if it already was (one notice
+        per episode, across restarts). A successful sync clears the mark."""
+        return bool(await self._execute(
+            "UPDATE mail_accounts SET error_notified_at=? "
+            "WHERE id=? AND error_notified_at IS NULL", (_now(), mailbox_id)))
 
     async def delete_mailbox(self, mailbox_id: str) -> None:
         await self._script([(f"DELETE FROM {table} WHERE message_id IN "
@@ -665,3 +678,11 @@ class MailStore:
             (_now(), json.dumps({**draft["fields"], "_pending_server_message_id": replacement_message_id},
                                ensure_ascii=False),
              draft["id"], json.dumps(draft["fields"], ensure_ascii=False))) == 1
+
+
+def _sqlite_schema(db) -> None:
+    db.executescript(SCHEMA)
+    for table, column, declaration in ADDED_COLUMNS:
+        existing = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+        if column not in existing:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")

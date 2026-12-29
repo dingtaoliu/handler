@@ -45,6 +45,44 @@ async def test_poller_backs_off_and_notifies_once_on_login_failure(env):
     assert due <= utcnow() + timedelta(seconds=mailbox.poll_seconds)  # backoff cleared
 
 
+async def test_stuck_mailbox_notifies_once_per_error_episode(env, caplog):
+    from handler.runtime.integrations.mailbox.transport import MailError
+    from handler.runtime.store.sqlite_users import User
+
+    await env.store.create_user(User("boss", "Boss", role="admin"))
+    await env.store.create_user(User("clerk", "Clerk"))
+    mailbox = await env.add_mailbox(owner_user_id=None)  # no targets: the admins
+    notes, wall = Notes(), [utcnow()]
+    make = lambda: MailboxPoller(env.service, env.mail_store, notifier=notes,  # noqa: E731
+                                 clock=Clock(), wall=lambda: wall[0])
+    poller = make()
+    await poller.poll_due(mailbox.id)  # a good sync
+    env.transport.fail_with = MailError("ReaderFailed: 1.eml is too large")
+    stuck = lambda: [r for r in caplog.records if r.getMessage() == "mailbox stuck"]  # noqa: E731
+    wall[0] = utcnow() + timedelta(hours=1)
+    await poller.poll_due(mailbox.id)
+    assert notes.sent == [] and stuck() == []
+    wall[0] = utcnow() + timedelta(hours=2, minutes=1)
+    await poller.poll_due(mailbox.id)
+    assert len(notes.sent) == 1 and len(stuck()) == 1
+    key, message, recipients = notes.sent[0]
+    assert key == f"mail:{mailbox.id}:status" and recipients == ["boss"]
+    assert "has not synced since" in message and "too large" in message
+    record = stuck()[0]
+    assert record.levelname == "ERROR" and record.mailbox == mailbox.id
+    assert record.status == "error" and record.since and "too large" in record.error
+    wall[0] += timedelta(hours=3)
+    await make().poll_due(mailbox.id)  # still broken, after a restart: nothing new
+    assert len(notes.sent) == 1 and len(stuck()) == 1
+    env.transport.fail_with = None
+    await poller.poll_due(mailbox.id)  # recovered: a new episode can notify again
+    assert (await env.mail_store.get_mailbox(mailbox.id)).error_notified_at is None
+    env.transport.fail_with = MailError("connection reset")
+    wall[0] = utcnow() + timedelta(hours=2, minutes=1)
+    await poller.poll_due(mailbox.id)
+    assert len(notes.sent) == 2 and len(stuck()) == 2 and "connection reset" in notes.sent[1][1]
+
+
 async def test_disabled_mailboxes_are_not_polled(env):
     mailbox = await env.add_mailbox(enabled=False)
     poller = MailboxPoller(env.service, env.mail_store, clock=Clock())

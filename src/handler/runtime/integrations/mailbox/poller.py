@@ -10,6 +10,12 @@ All instances on the host share one process-wide semaphore
 mailboxes there are, at most that many IMAP sessions run at once. A failing
 mailbox backs off exponentially (up to an hour); a login failure notifies the
 mailbox's users once until it recovers.
+
+Any other error that lasts STUCK_AFTER (no successful sync for that long) is a
+stuck mailbox: one ERROR log line `mailbox stuck` for the operator's alert and one
+notice to the mailbox's users (its admins when it has none). It is sent once per
+error episode: `mail_accounts.error_notified_at` remembers it across restarts and
+a successful sync clears it.
 """
 
 from __future__ import annotations
@@ -18,7 +24,7 @@ import asyncio
 import logging
 import random
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from ...types import utcnow
@@ -30,6 +36,7 @@ logger = logging.getLogger("handler.runtime.mailbox")
 
 POLL_TIMEOUT_SECONDS = 600.0
 MAX_BACKOFF_SECONDS = 3600.0
+STUCK_AFTER = timedelta(hours=2)
 _SEMAPHORES: dict[int, asyncio.Semaphore] = {}
 
 
@@ -132,13 +139,55 @@ class MailboxPoller:
                                                      "error": error, "retry_in": delay})
         first_auth_failure = status == "auth_failed" and mailbox.status != "auth_failed"
         await self.mail.record_sync(mailbox.id, status=status, error=error, synced=False)
-        if first_auth_failure and self.notifier is not None and mailbox.notify_targets:
-            try:
-                await self.notifier.send(
-                    f"mail:{mailbox.id}:status", None,
-                    f"Mailbox {mailbox.email}: login failed, so new mail is not being read. "
-                    "Update the password (or client authorization code) under Handler "
-                    "settings → Mailboxes.", mailbox.notify_targets)
-            except Exception:  # noqa: BLE001
-                logger.exception("mailbox failure notification failed")
+        if first_auth_failure:
+            await self._notify(
+                mailbox, f"Mailbox {mailbox.email}: login failed, so new mail is not being "
+                "read. Update the password (or client authorization code) under Handler "
+                "settings → Mailboxes.")
+        elif status != "auth_failed":
+            await self._check_stuck(mailbox, status, error)
         return delay
+
+    async def _check_stuck(self, mailbox, status: str, error: str) -> None:
+        """One notice and one `mailbox stuck` line once an error lasts STUCK_AFTER.
+
+        The episode is timed from the last successful sync, or from the mailbox's
+        last save when that is later (a just enabled or edited mailbox gets the
+        full STUCK_AFTER)."""
+        if mailbox.error_notified_at:
+            return
+        since = max((_parse(v) for v in (mailbox.last_sync_at, mailbox.updated_at,
+                                         mailbox.created_at) if v), default=None)
+        if since is None or self.wall() - since < STUCK_AFTER:
+            return
+        if not await self.mail.claim_error_notice(mailbox.id):
+            return
+        short = " ".join(error.split())[:200]
+        logger.error("mailbox stuck", extra={
+            "tenant": getattr(self.service, "instance_name", "") or "main",
+            "mailbox": mailbox.id, "status": status, "error": short,
+            "since": mailbox.last_sync_at})
+        synced = (f"has not synced since {_parse(mailbox.last_sync_at):%Y-%m-%d %H:%M} UTC"
+                  if mailbox.last_sync_at else "has not synced yet")
+        await self._notify(mailbox, f"Mailbox {mailbox.email} {synced}: {short}")
+
+    async def _notify(self, mailbox, message: str) -> None:
+        if self.notifier is None:
+            return
+        try:
+            targets = mailbox.notify_targets or await self._admins()
+            if targets:
+                await self.notifier.send(f"mail:{mailbox.id}:status", None, message, targets)
+        except Exception:  # noqa: BLE001
+            logger.exception("mailbox failure notification failed")
+
+    async def _admins(self) -> list[str]:
+        list_users = getattr(self.mail._store, "list_users", None)
+        if list_users is None:
+            return []
+        return [u.id for u in await list_users() if u.role == "admin" and not u.disabled]
+
+
+def _parse(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)

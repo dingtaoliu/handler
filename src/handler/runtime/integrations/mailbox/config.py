@@ -51,6 +51,7 @@ class Mailbox:
     last_sync_at: str | None = None
     last_error: str | None = None
     last_error_at: str | None = None
+    error_notified_at: str | None = None  # the stuck notice of this error episode (poller.py)
     created_at: str = field(default_factory=lambda: utcnow().isoformat())
     updated_at: str = field(default_factory=lambda: utcnow().isoformat())
 
@@ -73,7 +74,7 @@ class Mailbox:
 
 
 _ROW_FIELDS = ("id", "secret_ref", "status", "last_sync_at", "last_error", "last_error_at",
-               "created_at", "updated_at")
+               "error_notified_at", "created_at", "updated_at")
 _CONFIG_FIELDS = tuple(f.name for f in fields(Mailbox)
                        if f.name not in _ROW_FIELDS)
 
