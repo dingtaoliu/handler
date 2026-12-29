@@ -47,7 +47,6 @@ from .. import documents
 from ..images import sniff_file
 from ..settings import HARNESS_DEFAULT_MODELS
 from ..types import TokenUsage, utcnow
-from ..storage import StorageLimitReached, ensure_workspace_room
 from .base import RUN_LIMIT_NOTICE, HarnessError, RunEvent, RunEventKind, RunRequest
 from .pdf_files import PDFFiles
 
@@ -101,7 +100,8 @@ def _confined(workspace: Path, path: str) -> Path:
 
 def workspace_tools(workspace: Path, *, client: openai.AsyncOpenAI | None = None,
                     home: Path | None = None) -> list:
-    """read/write/list files under the run's workspace (e.g. attachments/)."""
+    """read/list files under the run's workspace (e.g. attachments/). Files are
+    written with the gateway's `write_file` (tools/files.py), shared by both harnesses."""
 
     pdf_files = PDFFiles(client, home) if client is not None else None
 
@@ -161,19 +161,7 @@ def workspace_tools(workspace: Path, *, client: openai.AsyncOpenAI | None = None
             parts.append(ToolOutputImage(image_url=f"data:{image.mime};base64,{data}"))
         return parts
 
-    @function_tool
-    def write_file(path: str, content: str) -> str:
-        """Create or overwrite a UTF-8 text file in the workspace."""
-        target = _confined(workspace, path)
-        try:
-            ensure_workspace_room(target, len(content.encode()))
-        except StorageLimitReached as exc:
-            return f"error: {exc}"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-        return f"wrote {len(content)} chars to {path}"
-
-    return [list_files, read_file, write_file]
+    return [list_files, read_file]
 
 
 def _input(req: RunRequest) -> str | list[dict[str, Any]]:

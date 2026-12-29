@@ -102,7 +102,10 @@ class FakeTelegram:
         if match["token"] != self.token:
             return self._error(401, "Unauthorized")
         method = match["method"]
-        params = json.loads(request.content or b"{}")
+        if request.headers.get("content-type", "").startswith("multipart/form-data"):
+            params = _multipart(request)
+        else:
+            params = json.loads(request.content or b"{}")
         self.calls.append((method, params))
         if self.failures.get(method):
             return self._error(*self.failures[method].pop(0))
@@ -121,6 +124,10 @@ class FakeTelegram:
             return self._ok({"message_id": self._message_id})
         if method in ("editMessageText", "answerCallbackQuery"):
             return self._ok(True)
+        if method == "sendDocument":
+            self._message_id += 1
+            params["message_id"] = self._message_id
+            return self._ok({"message_id": self._message_id})
         if method == "sendChatAction":
             return self._ok(True)
         if method == "getFile":
@@ -131,3 +138,23 @@ class FakeTelegram:
             return self._ok({"file_id": file_id, "file_path": file_path,
                              "file_size": len(data)})
         return self._error(404, "Not Found")
+
+
+def _multipart(request: httpx.Request) -> dict[str, Any]:
+    """Form fields as strings; a file field as {"filename", "content_type", "data"}."""
+    from email.parser import BytesParser
+    from email.policy import HTTP
+
+    head = f"Content-Type: {request.headers['content-type']}\r\n\r\n".encode()
+    message = BytesParser(policy=HTTP).parsebytes(head + request.read())
+    params: dict[str, Any] = {}
+    for part in message.iter_parts():
+        name = part.get_param("name", header="content-disposition")
+        filename = part.get_filename()
+        data = part.get_payload(decode=True)
+        if filename is not None:
+            params[name] = {"filename": filename, "content_type": part.get_content_type(),
+                            "data": data}
+        else:
+            params[name] = data.decode()
+    return params

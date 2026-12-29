@@ -1083,9 +1083,9 @@ async def _build_tenant_context(args, env, *, host, base_path, instance_name, re
         file_store = (S3FileStore.from_env(prefix=env.get("HANDLER_FILE_PREFIX", ""), env=dict(env))
                       if args.file_store == "s3" else LocalFileStore(data_dir / "files"))
         from .artifacts import ArtifactStore
-        from .tools.spreadsheets import SpreadsheetTools
+        from .tools.files import FileTools
         artifact_store = ArtifactStore(file_store)
-        gateway.register(SpreadsheetTools(
+        gateway.register(FileTools(
             lambda key: config.workspaces_dir / thread_slug(key), artifact_store))
         harnesses: dict = {}
         codex_allowed = allowed_harnesses is None or HarnessName.CODEX.value in allowed_harnesses
@@ -1224,7 +1224,7 @@ async def _build_tenant_context(args, env, *, host, base_path, instance_name, re
             workspace_sync=workspace_sync, file_store=file_store, services=host,
             extra={"on_tools_changed": tools_changed, "google_oauth": google_oauth,
                    "gmail_tools": gmail_tools, "uploads": uploads,
-                   "questions": questions})
+                   "questions": questions, "artifacts": artifact_store})
         contributions = integrations.collect_runtime(
             integration_ctx, reserved_tools={spec.name for spec in gateway.specs()})
         for _, tool_set in contributions.tool_sets:
@@ -1243,7 +1243,7 @@ async def _build_tenant_context(args, env, *, host, base_path, instance_name, re
                 store=store, bus=bus, token=shared_bot.token, tenant=name,
                 harness=settings.harness_source("chat"), uploads=uploads, users=auth.users,
                 gateway=gateway, questions=questions, transport=shared_bot.transport,
-                shared=shared_bot, limits=plan_limits, crontal_identity=crontal_id)
+                artifacts=artifact_store, shared=shared_bot, limits=plan_limits, crontal_identity=crontal_id)
             await telegram.load_config()  # what the sink's accepts() reads
             outbox.register(TelegramSink(telegram))
         intake_observers.extend(o for _, o in contributions.email_intake_observers)

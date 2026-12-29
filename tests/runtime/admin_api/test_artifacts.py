@@ -6,16 +6,16 @@ from handler.runtime.auth import Authenticator
 from handler.runtime.context import RunContext
 from handler.runtime.files import LocalFileStore
 from handler.runtime.gateway import Gateway, GrantPolicy
-from handler.runtime.tools.spreadsheets import SpreadsheetTools
+from handler.runtime.tools.files import FileTools
 from handler.runtime.web.admin_api import admin_router
 
 
 async def test_artifact_download_uses_existing_auth_and_survives_reload(world):
     artifacts = ArtifactStore(LocalFileStore(world.tmp_path / "durable"))
-    tool = SpreadsheetTools(lambda _: world.tmp_path / "workspace", artifacts).tools()[0]
+    tool = FileTools(lambda _: world.tmp_path / "workspace", artifacts).tools()[0]
     result = await tool.handler(RunContext("r", "chat:alice:c", "alice", "alice"), {
-        "path": "报价.csv", "columns": [{"key": "id", "heading": "ID", "type": "text"}],
-        "rows": [{"id": "01178"}]})
+        "path": "报价.csv", "visibility": "shared", "sheets": [{"name": "s", "columns": [
+            {"key": "id", "heading": "ID", "type": "text"}], "rows": [{"id": "01178"}]}]})
     file_id = result.content["artifact"]["id"]
     # A new app with an empty local upload cache still fetches the durable artifact.
     app = FastAPI()

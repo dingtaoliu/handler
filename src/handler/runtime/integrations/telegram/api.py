@@ -1,7 +1,7 @@
 """A small Telegram Bot API client (HTTPS JSON calls through httpx).
 
 Only what the integration uses: getMe, getUpdates (long polling), sendMessage,
-sendChatAction, getFile and file downloads. Every call opens its own client, so
+sendDocument (multipart upload), sendChatAction, getFile and file downloads. Every call opens its own client, so
 nothing is left open between polls. The bot token is part of every URL: it is
 never logged (httpx's request log lines are redacted by `_RedactToken`) and
 never put into an error message.
@@ -19,6 +19,8 @@ import httpx
 
 API_URL = "https://api.telegram.org"
 # Bot API downloads are limited to 20 MB; uploads.MAX_FILE_BYTES is the same.
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # sendDocument
+MAX_CAPTION = 1024
 TRANSPORT: httpx.AsyncBaseTransport | None = None
 
 _TOKEN_IN_TEXT = re.compile(r"bot\d+:[A-Za-z0-9_-]+")
@@ -100,11 +102,19 @@ class BotApi:
             timeout=httpx.Timeout(read_timeout, connect=10.0))
 
     async def call(self, method: str, params: dict[str, Any] | None = None, *,
-                   read_timeout: float | None = None) -> Any:
+                   read_timeout: float | None = None,
+                   files: dict[str, tuple[str, bytes, str]] | None = None) -> Any:
+        """A Bot API call: JSON params, or with `files` a multipart upload whose
+        params are sent as form fields."""
         url = f"{self.base_url}/bot{self._token}/{method}"
         try:
             async with self._client(read_timeout or self.timeout) as client:
-                response = await client.post(url, json=params or {})
+                if files:
+                    response = await client.post(
+                        url, files=files,
+                        data={k: str(v) for k, v in (params or {}).items()})
+                else:
+                    response = await client.post(url, json=params or {})
         except httpx.HTTPError as exc:
             raise TelegramError(method, f"{type(exc).__name__}: {exc}") from None
         try:
@@ -142,6 +152,18 @@ class BotApi:
         if buttons:
             params["reply_markup"] = {"inline_keyboard": buttons}
         return await self.call("sendMessage", params)
+
+    async def send_document(self, chat_id: int | str, filename: str, data: bytes,
+                            content_type: str = "application/octet-stream",
+                            caption: str = "") -> dict[str, Any]:
+        """Upload a file as a document (up to MAX_UPLOAD_BYTES); FileTooLarge past it."""
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise FileTooLarge(f"over {MAX_UPLOAD_BYTES} bytes")
+        params: dict[str, Any] = {"chat_id": chat_id}
+        if caption:
+            params["caption"] = caption[:MAX_CAPTION]
+        return await self.call("sendDocument", params, read_timeout=120.0,
+                               files={"document": (filename, data, content_type)})
 
     async def edit_message_text(self, chat_id: int | str, message_id: int, text: str,
                                 parse_mode: str | None = None) -> None:

@@ -129,6 +129,36 @@ async def test_long_reply_is_split_and_a_retry_sends_only_what_is_missing(ready)
     assert texts[0].startswith("paragraph 0") and "paragraph 119" in texts[-1]
 
 
+async def test_shared_files_follow_the_reply_once_even_on_retry(ready):
+    from handler.runtime.artifacts import ArtifactStore
+    from handler.runtime.files import LocalFileStore
+
+    artifacts = ArtifactStore(LocalFileStore(ready.tmp_path / "durable"))
+    ready.service.artifacts = artifacts
+    pdf = await artifacts.save("danny", "报价单.pdf", b"%PDF-1.4 test", "application/pdf")
+    other = await artifacts.save("zhijian", "secret.pdf", b"%PDF-1.4 other", "application/pdf")
+    attachments = [{"file_id": m.id, "filename": m.filename, "content_type": m.content_type,
+                    "size": m.size} for m in (pdf, other)]
+    payload = finished("Here is the PDF.", attachments=attachments).payload()
+    sink = TelegramSink(ready.service)
+    ready.fake.fail("sendDocument", 502, "Bad Gateway")  # the first upload fails once
+    with pytest.raises(DeliveryError) as raised:
+        await sink.deliver(payload)
+    assert raised.value.retryable
+    await sink.deliver(payload)
+    await sink.deliver(payload)  # a redelivery sends nothing again
+    texts = [params["text"] for params in ready.fake.sent]
+    assert texts[0] == "Here is the PDF."
+    # Another user's file is never uploaded here: a note points to the web app.
+    assert len(texts) == 2 and texts[1].startswith("secret.pdf could not be attached.")
+    attempts = ready.fake.methods("sendDocument")
+    assert len(attempts) == 2  # one failure, one success
+    document = attempts[-1]["document"]
+    assert document == {"filename": "报价单.pdf", "content_type": "application/pdf",
+                        "data": b"%PDF-1.4 test"}
+    assert attempts[-1]["chat_id"] == str(DANNY_TG)
+
+
 async def test_only_telegram_originated_runs_are_answered_there(ready):
     sink = TelegramSink(ready.service)
     assert sink.accepts(finished())

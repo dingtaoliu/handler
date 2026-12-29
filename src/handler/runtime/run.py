@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import AbstractSet, Any, Awaitable, Callable
 
 from . import documents
+from .artifacts import run_attachments
 from .bus import BusMessage, RunEventBus
 from .context import RunContext, current_run, reset_current_run, set_current_run
 from .gateway.tokens import RunTokens
@@ -264,8 +265,8 @@ def transcript_message(thread_key: str, run_id: str, ev: RunEvent,
              "is_error": bool(d.get("is_error")) or d.get("status") not in (None, "completed", "ok", "success"),
              "exit_code": d.get("exit_code")},
         ]
-        if (str(d.get("tool") or "").split("__")[-1] == "write_spreadsheet"
-                and d.get("status") in (None, "completed", "ok")):
+        if d.get("status") in (None, "completed", "ok") and not d.get("is_error"):
+            # A shared file (write_file / share_file receipt) is a download block.
             from .artifacts import artifact_block
             if attachment := artifact_block(d.get("output")):
                 blocks.append(attachment)
@@ -731,7 +732,8 @@ class RunExecutor:
                 raise LeaseLost(thread.key)
             self._publish(thread.key, run.id, "run_finished",
                           {"status": "completed", "text": receipt, "cost_usd": 0.0,
-                           "usage": run.usage.__dict__, "deterministic_receipt": True})
+                           "usage": run.usage.__dict__, "deterministic_receipt": True,
+                           "attachments": run_attachments(transcript)})
             await self._publish_task(thread, run.id)
             await self._emit_finished(thread, run, events, "completed", receipt, transcript)
             return
@@ -839,7 +841,8 @@ class RunExecutor:
             logger.info("run completed", extra={"cost_usd": cost, "output_tokens": usage.output_tokens})
             self._publish(thread.key, run.id, "run_finished",
                           {"status": "completed", "text": final_text, "cost_usd": cost,
-                           "usage": usage.__dict__})
+                           "usage": usage.__dict__,
+                           "attachments": run_attachments(transcript)})
             await self._publish_task(thread, run.id)
             await self._emit_finished(thread, run, events, "completed", final_text, transcript)
         except asyncio.CancelledError:
@@ -1303,6 +1306,7 @@ class RunExecutor:
                 "questions": [{"id": b.get("question_id"), "question": b.get("question"),
                                "options": [o.get("label") for o in b.get("options") or []]}
                               for b in blocks if b.get("type") == "question_request"],
+                "attachments": run_attachments(messages) if status == "completed" else [],
             }))
         except Exception:  # noqa: BLE001
             logger.exception("could not emit run.finished", extra={"run_id": run.id})

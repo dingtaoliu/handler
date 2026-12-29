@@ -41,7 +41,11 @@ UNTRUSTED_THREAD_TYPES = frozenset({"email", "crontal", "crontal_mail", "gmail",
 # future tools) persists into what other threads read and needs approval.
 # question.ask only notifies the merchant's own users and waits for one of
 # them to pick an answer (the record is flagged untrusted for the UI).
+# file.write writes the thread's own workspace (the native harness's old local
+# write_file was never gated); file.write / file.share with sharing deliver only
+# to the thread's own user.
 INSIDE_ACTIONS = frozenset({
+    "file.write", "file.share",
     "thread.set_title", "notify.send", "question.ask", "gmail.create_draft", "gmail.update_draft",
     "mail.draft_reply", "mail.update_draft", "mail.remember", "approval.continuation", "task.report",
 })

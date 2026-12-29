@@ -165,6 +165,12 @@ senders. Neither endpoint ever returns or accepts the token.
   sends readable text with the link destinations preserved. Long text is
   split at line breaks to fit Telegram's 4,096 characters, and a code block cut in
   two is closed and reopened.
+- **Files.** Files the run shared (`write_file` with `visibility: "shared"`,
+  `share_file`; see [generated-files.md](generated-files.md)) arrive in
+  `run.finished`'s `attachments` and are sent with `sendDocument` after the reply
+  text (50 MB limit). A file that is missing, belongs to another user, is too large
+  or is refused by Telegram gets a short note pointing to the web app instead. Each
+  file is a `telegram_sent` part (`<chat>:file:<file id>`), so a retry sends it once.
 - **Delivery.** Delivery uses the outbox's retries and backoff. The parts of a
   message that were already sent are not sent again on a retry (`telegram_sent`, kept
   7 days). Errors that will never succeed (a blocked bot, a deleted chat, a 400)

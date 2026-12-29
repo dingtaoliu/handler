@@ -207,7 +207,7 @@ def test_pending_approval_or_question_means_no_reminder():
                                                   [{"type": "approval_request"}])])
     assert not _needs_memory_nudge([work, Message(KEY, Role.EVENT,
                                                   [{"type": "question_request"}])])
-    assert _needs_memory_nudge([msg({"type": "tool_call", "name": "handler__write_spreadsheet"})])
+    assert _needs_memory_nudge([msg({"type": "tool_call", "name": "handler__write_file"})])
 
 
 # --- Codex gets the <handler_context> block on the turn, like openai_agents ---

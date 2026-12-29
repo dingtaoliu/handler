@@ -5,7 +5,9 @@
   from Telegram, or the run continued the thread on its own (an approval resolved,
   a question answered). A message typed into the same thread in the web app is
   answered in the web app only. Approvals and questions the run left waiting are
-  sent as their own messages with buttons (prompts.py). Any run resumed by a
+  sent as their own messages with buttons (prompts.py). Files the run shared
+  (`attachments`: write_file with visibility shared, share_file) follow the text
+  as documents (sendDocument). Any run resumed by a
   decision (approval.resolved, question.answered) also closes the thread's open
   prompts, so a decision made in the web app shows in Telegram.
 - Per-instance bots deliver `notification.created` (the `notify` tool, automations,
@@ -138,6 +140,9 @@ class TelegramSink:
                              app_name=self.service.app_name)
         if text:
             await self.service.send_markdown(chat_id, text, delivery_key=payload["key"])
+        if data.get("status") == "completed" and data.get("attachments"):
+            await self.service.send_attachments(chat_id, user_id, data["attachments"],
+                                                delivery_key=payload["key"])
         if buttons:
             prompts = self.service.prompts
             for approval in data.get("approvals") or []:

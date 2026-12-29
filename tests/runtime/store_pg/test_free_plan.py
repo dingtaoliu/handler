@@ -295,22 +295,24 @@ def test_workspace_writes_stop_at_the_limit(tmp_path):
     ensure_workspace_room(root / "t" / "more", 10_000)
 
 
-async def test_native_write_file_reports_the_limit_to_the_model(tmp_path):
+async def test_write_file_reports_the_limit_to_the_model(tmp_path):
+    from handler.runtime.artifacts import ArtifactStore
+    from handler.runtime.files import LocalFileStore
+    from handler.runtime.tools.files import FileTools
+
     root = tmp_path / "workspaces"
     workspace = root / "chat-1"
     workspace.mkdir(parents=True)
     register_workspace_limit(root, lambda: 10)
     try:
-        from agents.tool_context import ToolContext
-
-        tools = {tool.name: tool for tool in oa.workspace_tools(workspace)}
-        arguments = json.dumps({"path": "a.txt", "content": "x" * 100})
-        result = await tools["write_file"].on_invoke_tool(
-            ToolContext(None, tool_name="write_file", tool_call_id="c1",
-                        tool_arguments=arguments), arguments)
+        tool = FileTools(lambda _: workspace,
+                         ArtifactStore(LocalFileStore(tmp_path / "files"))).tools()[0]
+        result = await tool.handler(RunContext("r", "chat:a:c", "a", "a"),
+                                    {"path": "a.txt", "content": "x" * 100})
     finally:
         unregister_workspace_limit(root)
-    assert "storage" in str(result) and not (workspace / "a.txt").exists()
+    assert result.is_error and "storage" in str(result.content)
+    assert not (workspace / "a.txt").exists()
 
 
 async def test_inbound_mail_is_stored_even_when_the_workspace_is_full(base_env, pg_dsn, monkeypatch):

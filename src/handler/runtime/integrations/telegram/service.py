@@ -81,7 +81,7 @@ class TelegramService:
                  transport: Any = None, wall: Callable[[], datetime] = utcnow,
                  long_poll_seconds: int = LONG_POLL_SECONDS, shared: Any = None,
                  limits: Any = None,
-                 crontal_identity: Any = None) -> None:
+                 crontal_identity: Any = None, artifacts: Any = None) -> None:
         from ...uploads import MAX_FILE_BYTES
 
         self.core = store
@@ -91,6 +91,7 @@ class TelegramService:
         self.tenant = tenant or "main"
         self.harness = harness
         self.uploads = uploads
+        self.artifacts = artifacts  # ArtifactStore: files a run shared (send_attachments)
         self.users = users  # the tenant's UsersStore (mapping, button presses)
         self.gateway = gateway  # approvals decided from Telegram buttons
         self.questions = questions  # QuestionService: questions answered from Telegram
@@ -531,6 +532,55 @@ class TelegramService:
                 if not plain.strip() or fmt.utf16_len(plain) > fmt.MAX_MESSAGE:
                     plain = source
                 await api.send_message(chat_id, plain)
+            if delivery_key:
+                await self.store.mark_sent(delivery_key, part)
+            sent += 1
+        return sent
+
+
+    async def send_attachments(self, chat_id: str, user_id: str,
+                               attachments: list[dict[str, Any]], *,
+                               delivery_key: str | None = None) -> int:
+        """Send a run's shared files as documents, after its reply text. A file
+        that is missing, too large or refused by Telegram gets a short note
+        pointing to the web app instead. Retryable failures raise TelegramError;
+        files already sent (or noted) are skipped on the retry."""
+        from .api import FileTooLarge
+        from .sink import web_pointer
+
+        api = self.api()
+        sent = 0
+        for attachment in attachments:
+            file_id = str(attachment.get("file_id") or "")
+            if not file_id:
+                continue
+            part = f"{chat_id}:file:{file_id}"
+            if delivery_key and await self.store.was_sent(delivery_key, part):
+                continue
+            filename = str(attachment.get("filename") or "file")
+            meta = data = None
+            if self.artifacts is not None:
+                meta = await self.artifacts.get(file_id)
+                if meta is not None and meta.user_id == user_id:
+                    data = await self.artifacts.data(file_id)
+            problem = None
+            if data is None:
+                problem = "could not be attached"
+            else:
+                try:
+                    await api.send_document(chat_id, meta.filename, data, meta.content_type)
+                except FileTooLarge:
+                    problem = "is too large for Telegram"
+                except TelegramError as exc:
+                    if exc.retryable:
+                        raise
+                    problem = "could not be sent here"
+                    logger.warning("telegram refused a document", extra={
+                        "tenant": self.tenant, "error": exc.description[:200]})
+            if problem:
+                note = f"{filename} {problem}. " + web_pointer(
+                    self.web_url(), "Download it", self.app_name)
+                await api.send_message(chat_id, note)
             if delivery_key:
                 await self.store.mark_sent(delivery_key, part)
             sent += 1

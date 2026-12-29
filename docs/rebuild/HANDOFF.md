@@ -1,5 +1,15 @@
 # Handoff: handler rebuild
 
+## 2026-12-29 General `write_file`, `share_file` and file attachments (#7, not deployed)
+
+- One gateway `write_file` (txt, md, json, html, csv, xlsx, Markdown → PDF) and
+  `share_file` replace the native harness's `write_file` and `write_spreadsheet`.
+  `visibility: "shared"` stores a durable artifact; the run's shared files are
+  `attachments` on `run.finished` (outbox) and `run_finished` (bus). Telegram sends
+  them with `sendDocument` after the reply. See [generated-files.md](generated-files.md).
+- New direct dependency `markdown-it-py` (already installed through `rich`). No
+  schema change. WeCom delivery is dingtaoliu/hephaestus#71; download links #11.
+
 ## 2026-12-06 shared Telegram notification delivery
 
 - Handler **v75** at `d5bc5c3`, image `1a341c1e3463` (2,152,041,767 bytes),
@@ -381,7 +391,7 @@ records while establishing why the incomplete import was confirmed.
 CSV export tool and durable chat downloads released as **v54**, runtime `4339dd6`,
 image `d38375a1d3b3`, backup **b032**, rollback **v53**. Full suite **1,230 passed,
 2 skipped**; live synthetic BSS artifact persistence/download and all three
-instance health/auth checks passed. See [csv-spreadsheets.md](csv-spreadsheets.md).
+instance health/auth checks passed. See [csv-spreadsheets.md](generated-files.md).
 
 Mail capability filtering and draft tooling released as **v55**, runtime `9c5c030`,
 image `1cabdadd96ac`, backup **b033**, rollback **v54**. Full suite **1,242 passed,

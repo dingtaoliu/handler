@@ -8,6 +8,7 @@ from dataclasses import asdict
 from typing import Any
 
 from .files import FileStore
+from .types import Role
 from .uploads import UploadedFile, sanitize_filename
 
 _ID = re.compile(r"[0-9a-f]{32}")
@@ -44,8 +45,12 @@ class ArtifactStore:
         return await self.files.get(f"artifacts/{file_id}/data")
 
 
+SHARED_STATUSES = ("shared", "ready_to_download")  # write_file/share_file; old CSV receipts
+
+
 def artifact_block(output: Any) -> dict | None:
-    """Decode our own tool's receipt through native/CLI MCP content wrappers."""
+    """The `file` block of a shared-file receipt (write_file, share_file), decoded
+    through native/CLI MCP content wrappers; None for any other output."""
     if isinstance(output, str):
         try:
             output = json.loads(output)
@@ -57,11 +62,31 @@ def artifact_block(output: Any) -> dict | None:
                 return block
     if isinstance(output, dict):
         artifact = output.get("artifact")
-        if isinstance(artifact, dict) and _ID.fullmatch(str(artifact.get("id", ""))):
+        if (isinstance(artifact, dict) and output.get("status") in SHARED_STATUSES
+                and _ID.fullmatch(str(artifact.get("id", "")))):
+            size = artifact.get("size")
             return {"type": "file", "file_id": artifact["id"],
                     "filename": sanitize_filename(artifact.get("filename")),
-                    "content_type": "text/csv"}
+                    "content_type": str(artifact.get("content_type")
+                                        or "application/octet-stream"),
+                    "size": size if isinstance(size, int) else None}
         for key in ("text", "content"):
             if key in output and (block := artifact_block(output[key])):
                 return block
     return None
+
+
+def run_attachments(messages: list[Any] | None) -> list[dict]:
+    """The files a run shared (its tool messages' file blocks), once each."""
+    seen: set[str] = set()
+    found: list[dict] = []
+    for message in messages or []:
+        if message.role != Role.TOOL:
+            continue
+        for block in message.blocks:
+            if block.get("type") == "file" and block.get("file_id") not in seen:
+                seen.add(block["file_id"])
+                found.append({"file_id": block["file_id"], "filename": block.get("filename"),
+                              "content_type": block.get("content_type"),
+                              "size": block.get("size")})
+    return found
