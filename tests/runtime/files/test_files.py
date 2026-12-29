@@ -23,7 +23,7 @@ class FakeS3:
         self.page_size = 2
 
     def put_object(self, Bucket, Key, Body, ContentType=None):
-        self.objects[Key] = (Body, ContentType)
+        self.objects[Key] = (Body if isinstance(Body, bytes) else Body.read(), ContentType)
 
     def get_object(self, Bucket, Key):
         if Key not in self.objects:
@@ -148,3 +148,33 @@ async def test_s3_from_env():
     store = S3FileStore.from_env("pre", env)
     assert store._bucket == "b" and store._prefix == "pre"
     assert store._client.meta.region_name == "us-east-1"
+
+
+async def test_s3_sync_streams_large_files(tmp_path):
+    class BoundedBody(io.BytesIO):
+        def read(self, size=-1):
+            assert 0 < size <= 1024 * 1024
+            return super().read(size)
+
+    class StreamingS3(FakeS3):
+        def put_object(self, Bucket, Key, Body, ContentType=None):
+            assert Body.seekable()
+            super().put_object(Bucket, Key, Body, ContentType)
+            self.upload = Body
+
+        def get_object(self, Bucket, Key):
+            self.download = BoundedBody(self.objects[Key][0])
+            return {"Body": self.download}
+
+    client = StreamingS3()
+    store = S3FileStore("bucket", client=client)
+    src = tmp_path / "src"
+    src.mkdir()
+    data = b"invoice" * 300_000
+    (src / "invoice.txt").write_bytes(data)
+    assert await store.sync_up(src, "ws") == 1
+    assert client.upload.closed
+    assert client.objects["ws/invoice.txt"] == (data, "text/plain")
+    assert await store.sync_down("ws", tmp_path / "dest") == 1
+    assert client.download.closed
+    assert (tmp_path / "dest/invoice.txt").read_bytes() == data

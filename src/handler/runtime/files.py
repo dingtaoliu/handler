@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import mimetypes
 import os
+import shutil
+from contextlib import closing
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Protocol
 
@@ -132,7 +134,7 @@ async def _bounded(coros, limit: int = SYNC_CONCURRENCY) -> list:
     return await asyncio.gather(*(run(c) for c in coros))
 
 
-async def _sync_down(store: FileStore, prefix: str, local_dir: Path,
+async def _sync_down(store: LocalFileStore | S3FileStore, prefix: str, local_dir: Path,
                      skip: Callable[[str], bool] | None = None) -> int:
     prefix = clean_key(prefix, allow_empty=True)
     local_dir.mkdir(parents=True, exist_ok=True)
@@ -148,6 +150,8 @@ async def _sync_down(store: FileStore, prefix: str, local_dir: Path,
         jobs.append((key, target))
 
     async def fetch(key: str, target: Path) -> int:
+        if isinstance(store, S3FileStore):
+            return await asyncio.to_thread(store._download, key, target)
         data = await store.get(key)
         if data is None:
             return 0
@@ -158,7 +162,7 @@ async def _sync_down(store: FileStore, prefix: str, local_dir: Path,
     return sum(await _bounded(fetch(key, target) for key, target in jobs))
 
 
-async def _sync_up(store: FileStore, local_dir: Path, prefix: str,
+async def _sync_up(store: LocalFileStore | S3FileStore, local_dir: Path, prefix: str,
                    only: set[str] | None = None) -> int:
     prefix = clean_key(prefix, allow_empty=True)
     files = [p for p in _local_files(local_dir)
@@ -166,7 +170,11 @@ async def _sync_up(store: FileStore, local_dir: Path, prefix: str,
 
     async def send(path: Path) -> int:
         key = _join(prefix, path.relative_to(local_dir).as_posix())
-        await store.put(key, path.read_bytes(), mimetypes.guess_type(path.name)[0])
+        content_type = mimetypes.guess_type(path.name)[0]
+        if isinstance(store, S3FileStore):
+            await asyncio.to_thread(store._upload, key, path, content_type)
+        else:
+            await store.put(key, path.read_bytes(), content_type)
         return 1
 
     return sum(await _bounded(send(p) for p in files))
@@ -197,6 +205,24 @@ class S3FileStore:
 
     def _key(self, key: str, *, allow_empty: bool = False) -> str:
         return _join(self._prefix, clean_key(key, allow_empty=allow_empty))
+
+    # A workspace sync can have 16 transfers in flight per run. Keep each
+    # file open in its worker for the entire request, including SDK retries.
+    def _upload(self, key: str, path: Path, content_type: str | None) -> None:
+        extra = {"ContentType": content_type} if content_type else {}
+        with path.open("rb") as body:
+            self._client.put_object(Bucket=self._bucket, Key=self._key(key), Body=body, **extra)
+
+    def _download(self, key: str, target: Path) -> int:
+        try:
+            response = self._client.get_object(Bucket=self._bucket, Key=self._key(key))
+        except self._client.exceptions.NoSuchKey:
+            return 0
+        with closing(response["Body"]) as body:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("wb") as output:
+                shutil.copyfileobj(body, output, length=256 * 1024)
+        return 1
 
     async def put(self, key: str, data: bytes, content_type: str | None = None) -> None:
         extra = {"ContentType": content_type} if content_type else {}

@@ -73,7 +73,8 @@ def _digests(root: Path) -> dict[str, str]:
     out: dict[str, str] = {}
     for path in root.rglob("*"):
         if path.is_file() and not path.is_symlink():
-            out[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+            with path.open("rb") as source:
+                out[path.relative_to(root).as_posix()] = hashlib.file_digest(source, "sha256").hexdigest()
     return out
 
 
