@@ -56,11 +56,12 @@ class FakeStore:
         return next((e for e, _ in self.events.values() if e.idempotency_key == key), None)
 
     async def list_threads(self, owner_user_id=None, limit=100, types=None,
-                           exclude_types=None):
+                           exclude_types=None, key_prefix=None):
         return [t for t in self.threads.values()
                 if owner_user_id in (None, t.owner_user_id)
                 and (not types or t.type in types)
-                and t.type not in (exclude_types or ())]
+                and t.type not in (exclude_types or ())
+                and t.key.startswith(key_prefix or "")]
 
     async def thread_metadata(self, keys, user_id):
         return {}
@@ -226,6 +227,39 @@ async def test_thread_list_filters_by_type_before_the_cap(users):
         # Another member's chat stays hidden, filtered or not.
         assert other not in await keys(type="chat")
         assert (await c.get("/api/threads", params={"user_id": "u2", "type": "chat"})).json() == []
+
+
+async def test_thread_list_filters_by_key_prefix_before_the_cap(users):
+    """`key_prefix` filters in the store, literally; visibility rules still hold."""
+    await users.create_user(User("u2", "User Two"))
+    _, token = await users.create_token("u1")
+    specs = [("chat:u1:wecom-1", "u1"), ("chat:u1:c1", "u1"), ("chat:u2:wecom-1", "u2"),
+             ("chat:u1:wecomX1", "u1")]
+    for key, owner in specs:
+        await users.put(Event(type="chat.message", source="web", payload={"text": key},
+                              idempotency_key=key, thread_key=key, user_id=owner),
+                        ThreadSpec(key, ThreadType.CHAT, Lane.INTERACTIVE, owner_user_id=owner))
+    app = create_app(users, RunEventBus(), Authenticator(users, "admin-key-for-tests"))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://t",
+        headers={"Authorization": f"Bearer {token}"},
+    ) as c:
+        async def keys(**params):
+            r = await c.get("/api/threads", params=params)
+            assert r.status_code == 200
+            return sorted(t["key"] for t in r.json())
+
+        assert await keys(user_id="u1", key_prefix="chat:u1:wecom-") == ["chat:u1:wecom-1"]
+        # A member can't widen the prefix into another user's threads.
+        assert await keys(key_prefix="chat:u2:") == []
+        assert await keys(key_prefix="chat:") == [
+            "chat:u1:c1", "chat:u1:wecom-1", "chat:u1:wecomX1"]
+        # `%` and `_` are literal, and the match is case-sensitive.
+        assert await keys(key_prefix="chat:u1:%") == []
+        assert await keys(key_prefix="chat:u1:wecom_") == []
+        assert await keys(key_prefix="CHAT:u1:") == []
+        assert await keys(user_id="u1", key_prefix="") == sorted(
+            k for k, o in specs if o == "u1")
 
 async def test_sse_delivers_and_heartbeats(bus):
     gen = sse_stream(bus, "chat:u:c", heartbeat_seconds=0.05)

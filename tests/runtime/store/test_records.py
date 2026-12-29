@@ -110,6 +110,13 @@ async def test_thread_listing_type_filters(store, clock, spec, event):
         auto.key, spec.key]
     assert keys(await store.list_threads(types=["mail"], exclude_types=["mail"])) == []
     assert await store.list_threads(types=["crontal"]) == []
+    # `key_prefix` applies before the limit and matches literally.
+    assert keys(await store.list_threads(key_prefix="mail:box:", limit=1)) == [mails[-1]]
+    assert keys(await store.list_threads(owner_user_id="u", key_prefix="chat:")) == [spec.key]
+    assert await store.list_threads(key_prefix="mail:%") == []
+    assert await store.list_threads(key_prefix="mail_box") == []
+    assert await store.list_threads(key_prefix="mail\\") == []
+    assert await store.list_threads(key_prefix="MAIL:") == []
 
 
 async def test_message_round_trip_ordering_limit_and_before(store, clock, running):

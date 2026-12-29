@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from ..event_rules import MATCH, plan, selector
-from .base import WorkSignal, WorkState
+from .base import WorkSignal, WorkState, like_prefix
 from .usage import SQLiteUsage
 from .due_work import DueWriter
 from .run_failures import (
@@ -559,6 +559,7 @@ class SQLiteCore(DueWriter, SQLiteUsage):
     async def list_threads(
         self, owner_user_id: str | None = None, limit: int = 100,
         types: Sequence[str] | None = None, exclude_types: Sequence[str] | None = None,
+        key_prefix: str | None = None,
     ) -> list[Thread]:
         clauses: list[str] = []
         parameters: list[Any] = []
@@ -571,6 +572,11 @@ class SQLiteCore(DueWriter, SQLiteUsage):
         if exclude_types:
             clauses.append(f"type NOT IN ({', '.join('?' * len(exclude_types))})")
             parameters.extend(exclude_types)
+        if key_prefix:
+            # SQLite's LIKE ignores ASCII case; the substr check keeps the
+            # match case-sensitive, as on Postgres.
+            clauses.append("key LIKE ? ESCAPE '\\' AND substr(key, 1, ?) = ?")
+            parameters.extend((like_prefix(key_prefix), len(key_prefix), key_prefix))
         where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
         parameters.append(limit)
         return await self._list(

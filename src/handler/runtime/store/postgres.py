@@ -33,7 +33,7 @@ from .postgres_hub import (
     CONTROL_SCHEMA, SCHEMA_LOCK, SHARED_CHANNEL, PostgresHub,
 )
 from ..event_rules import MATCH, plan, selector
-from .base import WorkSignal, WorkState
+from .base import WorkSignal, WorkState, like_prefix
 from .usage import PostgresUsage
 from .due_work import LOCAL_PG_DDL, DueWriter
 from .run_failures import (
@@ -931,6 +931,7 @@ class PostgresCore(DueWriter, PostgresUsage):
     async def list_threads(
         self, owner_user_id: str | None = None, limit: int = 100,
         types: Sequence[str] | None = None, exclude_types: Sequence[str] | None = None,
+        key_prefix: str | None = None,
     ) -> list[Thread]:
         clauses: list[str] = []
         parameters: list[Any] = []
@@ -943,6 +944,9 @@ class PostgresCore(DueWriter, PostgresUsage):
         if exclude_types:
             clauses.append("NOT (type = ANY(%s))")
             parameters.append(list(exclude_types))
+        if key_prefix:
+            clauses.append("key LIKE %s ESCAPE '\\'")
+            parameters.append(like_prefix(key_prefix))
         where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
         parameters.append(limit)
         return await self._list(

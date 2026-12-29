@@ -40,6 +40,12 @@ if TYPE_CHECKING:
     from .thread_imports import ImportOutcome, ThreadImport
 
 
+def like_prefix(prefix: str) -> str:
+    """A LIKE pattern (with `ESCAPE '\\'`) matching keys that start with `prefix`
+    literally: `%`, `_` and `\\` in it are escaped."""
+    return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
 class WorkSignal(asyncio.Event):
     """A store's in-process "work may be waiting" signal.
 
@@ -172,9 +178,11 @@ class Store(EventQueue, Protocol):
     async def list_threads(
         self, owner_user_id: str | None = None, limit: int = 100,
         types: Sequence[str] | None = None, exclude_types: Sequence[str] | None = None,
+        key_prefix: str | None = None,
     ) -> list[Thread]:
-        """Threads by latest activity. `types` keeps only those thread types and
-        `exclude_types` drops them; both apply before `limit`."""
+        """Threads by latest activity. `types` keeps only those thread types,
+        `exclude_types` drops them, and `key_prefix` keeps keys starting with it
+        (matched literally and case-sensitively); all apply before `limit`."""
         ...
 
     async def import_thread(self, spec: "ThreadImport") -> "ImportOutcome":
