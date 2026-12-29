@@ -288,6 +288,11 @@ class Store(EventQueue, Protocol):
         """Append messages atomically. Fenced."""
         ...
 
+    async def append_message(self, message: Message) -> None:
+        """Append one message without a lease and without starting a run (an
+        automation's result delivered to the chat that created it)."""
+        ...
+
     async def list_messages(
         self, thread_key: str, limit: int = 200, before: datetime | None = None,
         *, newest: bool = False,

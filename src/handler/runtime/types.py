@@ -283,7 +283,9 @@ class Schedule:
     model: str | None = None
     enabled: bool = True
     one_shot: bool = False  # derived from an "at:" spec; disabled after firing
-    parent_thread_key: str | None = None  # set for async delegation
+    # The chat thread that created the automation; its runs' `notify` results
+    # are also added to that chat's transcript and sent with `origin_thread_key`.
+    parent_thread_key: str | None = None
     next_run_at: datetime | None = None
     last_run_at: datetime | None = None
     id: str = field(default_factory=lambda: new_id("sch"))

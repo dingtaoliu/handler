@@ -1095,6 +1095,10 @@ class PostgresCore(DueWriter, PostgresUsage):
 
         return await self._fenced(lease, write)
 
+    async def append_message(self, message: Message) -> None:
+        async with self._conn() as conn:
+            await _insert(conn, "messages", _values(message))
+
     async def list_messages(
         self, thread_key: str, limit: int = 200, before: datetime | None = None,
         *, newest: bool = False,

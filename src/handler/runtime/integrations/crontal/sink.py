@@ -21,7 +21,7 @@ CALLBACK_PATH = "/api/v1/handler/callbacks/notifications"
 SIGNATURE_HEADER = "X-Handler-Signature"
 INSTANCE_HEADER = "X-Handler-Instance"
 WIRE_FIELDS = ("id", "instance", "recipients", "message", "thread_key", "run_id",
-               "thread_type", "thread_title", "created_at")
+               "thread_type", "thread_title", "created_at", "origin_thread_key")
 # Bad requests never succeed on retry; everything else (401 during secret
 # rotation, 404 before Crontal ships the endpoint, 5xx, timeouts) may.
 PERMANENT_STATUS = {400, 413, 422}

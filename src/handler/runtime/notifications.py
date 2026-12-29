@@ -4,6 +4,11 @@
 notifications (quota and question notices). A failed run notifies nobody: its
 signal is the operator's `run failed` log line (run.py). Delivery to integrations
 (e.g. Crontal's bell) happens through the outbox's sinks, never here.
+
+A notification from an automation created in a chat (`Schedule.parent_thread_key`)
+also goes back to that chat: it is appended to the chat's transcript as an
+assistant message (no run is started; the chat's next turn is told about it,
+see `RunExecutor._stream`) and sinks get its key as `origin_thread_key`.
 """
 from __future__ import annotations
 
@@ -15,11 +20,12 @@ from typing import Any
 from .bus import BusMessage, RunEventBus
 from .sinks import NOTIFICATION_CREATED, DomainEvent, Outbox
 from .store.sqlite_memory import Notification
-from .types import new_id, utcnow
+from .types import Message, Role, new_id, utcnow
 
 logger = logging.getLogger("handler.runtime.notifications")
 
 ALL = "all"
+AUTOMATION_PREFIX = "automation:"
 
 
 class Notifier:
@@ -51,11 +57,13 @@ class Notifier:
             raise ValueError("to must be a list of user ids or 'all'")
         notification_id = new_id("ntf")
         created_at = utcnow()
+        origin = await self._deliver_to_origin(thread_key, run_id, message, notification_id)
         rows = []
         for user in dict.fromkeys(local):
             row = await self.store.add_notification(user, thread_key, run_id, message)
             data = asdict(row)
             data["created_at"] = row.created_at.isoformat()
+            data["origin_thread_key"] = origin
             self.bus.publish(BusMessage(thread_key, run_id, "notification", data))
             rows.append(row)
         if self.outbox is not None and self.outbox.sinks:
@@ -67,8 +75,39 @@ class Notifier:
                 "thread_type": thread_type, "thread_title": thread_title,
                 "created_at": created_at.isoformat(),
                 "notification_ids": [row.id for row in rows],
+                "origin_thread_key": origin,
             }, occurred_at=created_at))
         return notification_id, rows
+
+    async def _deliver_to_origin(self, thread_key: str, run_id: str | None, message: str,
+                                 notification_id: str) -> str | None:
+        """Add an automation's notification to the chat that created it.
+
+        Returns that chat's thread key, or None (not an automation, created
+        outside a chat, or the chat is gone). A failure here never stops the
+        notification itself.
+        """
+        if not thread_key.startswith(AUTOMATION_PREFIX) or not hasattr(self.store, "get_schedule"):
+            return None
+        schedule_id = thread_key[len(AUTOMATION_PREFIX):]
+        try:
+            schedule = await self.store.get_schedule(schedule_id)
+            origin = schedule.parent_thread_key if schedule is not None else None
+            if not origin or await self.store.get_thread(origin) is None:
+                return None
+            await self.store.append_message(Message(
+                origin, Role.ASSISTANT, [{"type": "text", "text": f"{schedule.name}: {message}"}],
+                raw={"automation_result": {
+                    "schedule_id": schedule.id, "name": schedule.name, "run_id": run_id,
+                    "notification_id": notification_id, "thread_key": thread_key}}))
+        except Exception:
+            logger.warning("automation result not delivered to its chat", exc_info=True,
+                           extra={"thread_key": thread_key})
+            return None
+        # Any message on the chat's thread makes an open web chat reload.
+        self.bus.publish(BusMessage(origin, None, "message_added",
+                                    {"schedule_id": schedule_id, "run_id": run_id}))
+        return origin
 
     async def _thread_info(self, thread_key: str) -> tuple[str | None, str | None]:
         try:

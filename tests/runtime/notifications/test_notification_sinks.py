@@ -7,11 +7,13 @@ import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
 import pytest
 
 from handler.runtime.bus import RunEventBus
+from handler.runtime.context import RunContext
 from handler.runtime.dispatcher import Dispatcher
 from handler.runtime.harness.base import HarnessError, RunEvent, RunEventKind
 from handler.runtime.integrations.crontal.sink import (
@@ -22,6 +24,7 @@ from handler.runtime.integrations.crontal.sink import (
 from handler.runtime.notifications import Notifier
 from handler.runtime.observability.pricing import PriceTable
 from handler.runtime.run import RunConfig, RunExecutor
+from handler.runtime.scheduler import Scheduler
 from handler.runtime.sinks import (
     NOTIFICATION_CREATED,
     DeliveryError,
@@ -32,7 +35,9 @@ from handler.runtime.sinks import (
 from handler.runtime.store.deliveries import DEAD, DELIVERED, PENDING
 from handler.runtime.store.sqlite import SQLiteStore
 from handler.runtime.store.sqlite_users import User
-from handler.runtime.types import Event, Lane, RunStatus, ThreadSpec, ThreadType
+from handler.runtime.tools.automation import AutomationTools
+from handler.runtime.tools.notify import NotifyTools
+from handler.runtime.types import Event, Lane, Role, RunStatus, ThreadSpec, ThreadType
 from handler.runtime.web.ingest import verify
 
 
@@ -158,7 +163,7 @@ async def test_crontal_sink_signs_and_posts_wire_payload():
     assert body == {"id": "ntf_1", "instance": "bss", "recipients": ["2"], "message": "Hi",
                     "thread_key": "automation:daily", "run_id": "run_1",
                     "thread_type": "automation", "thread_title": "Daily",
-                    "created_at": "2026-10-18T12:00:00+00:00"}
+                    "created_at": "2026-10-18T12:00:00+00:00", "origin_thread_key": None}
 
 
 @pytest.mark.parametrize("status,retryable", [(500, True), (401, True), (404, True),
@@ -354,3 +359,69 @@ async def test_redeliver_requeues_dead_rows_and_they_deliver(store):
     assert await store.redeliver(sink.name) == 1  # every dead row of the sink
     assert await outbox.deliver_once() == 1
     assert {d.status for d in await store.list_deliveries()} == {"delivered"}
+
+
+# ── automation results go back to the chat that created the automation (#14) ──
+CHAT = "chat:owner:wecom-1"
+
+
+async def _create(store, thread_key):
+    scheduler = Scheduler(store)
+    scheduler.wake = Mock()
+    create = {s.name: s for s in AutomationTools(store, scheduler).tools()}["automation_create"]
+    result = await create.handler(RunContext("run_c", thread_key, user_id="owner"), {
+        "name": "Break reminder", "prompt": "Remind me", "schedule": "every 1h"})
+    return await store.get_schedule(result.content["schedule_id"])
+
+
+async def _notify(store, notifier, schedule, message):
+    notify = NotifyTools(store, notifier.bus, notifier=notifier).tools()[0]
+    result = await notify.handler(RunContext("run_a", f"automation:{schedule.id}"),
+                                  {"message": message, "to": ["owner"]})
+    assert not result.is_error
+
+
+async def test_chat_automation_result_lands_in_the_chat(store, tmp_path):
+    dispatcher, notifier, harness = await _failure_env(store, tmp_path)
+    harness.fail = False
+    await _put(store, CHAT, ThreadType.CHAT, "hello", "chat.message")
+    await _drain(dispatcher)
+    before = await store.list_messages(CHAT)
+
+    schedule = await _create(store, CHAT)
+    assert schedule.parent_thread_key == CHAT
+    await _notify(store, notifier, schedule, "Time for a break")
+
+    added = (await store.list_messages(CHAT))[len(before):]
+    (message,) = added
+    assert message.role == Role.ASSISTANT and message.run_id is None
+    assert message.blocks == [{"type": "text", "text": "Break reminder: Time for a break"}]
+    assert message.raw["automation_result"]["schedule_id"] == schedule.id
+    assert await store.pending_events(CHAT) == [] and len(await store.list_runs(CHAT)) == 1
+    # The bell notification is unchanged: on the automation's thread.
+    (bell,) = await store.list_notifications("owner")
+    assert bell.thread_key == f"automation:{schedule.id}"
+
+    sink = notifier.outbox.sinks["fake"]
+    await notifier.outbox.deliver_once()
+    (payload,) = sink.payloads
+    assert payload["data"]["origin_thread_key"] == CHAT
+    wire = json.loads(CrontalNotificationSink("https://c.test", "s", "main").body(payload))
+    assert wire["origin_thread_key"] == CHAT
+
+    # The chat's next turn is told what the automation said.
+    await _put(store, CHAT, ThreadType.CHAT, "thanks", "chat.message")
+    await _drain(dispatcher)
+    assert "Break reminder: Time for a break" in harness.prompts[-1]
+    assert "Time for a break" not in harness.prompts[0]
+
+
+async def test_automation_created_outside_a_chat_behaves_as_before(store, tmp_path):
+    _, notifier, _ = await _failure_env(store, tmp_path)
+    schedule = await _create(store, "email:conv-1")
+    assert schedule.parent_thread_key is None
+    await _notify(store, notifier, schedule, "Checked")
+    assert await store.list_messages("email:conv-1") == []
+    await notifier.outbox.deliver_once()
+    (payload,) = notifier.outbox.sinks["fake"].payloads
+    assert payload["data"]["origin_thread_key"] is None

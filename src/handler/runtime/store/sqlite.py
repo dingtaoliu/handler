@@ -724,6 +724,9 @@ class SQLiteCore(DueWriter, SQLiteUsage):
 
         return await self._fenced(lease, write)
 
+    async def append_message(self, message: Message) -> None:
+        await self._call(lambda db: _insert(db, "messages", _values(message)))
+
     async def list_messages(
         self, thread_key: str, limit: int = 200, before: datetime | None = None,
         *, newest: bool = False,

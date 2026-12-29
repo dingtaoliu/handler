@@ -977,20 +977,32 @@ class RunExecutor:
         """The final text, and whether the harness compacted the session's history."""
         input_count = len(transcript)
         if req.session_id:
-            # Receipts bypassed the model; carry them into its next real turn.
-            # Stop at the latest ordinary assistant response to avoid replaying
-            # receipts the model has already consumed. No raw tool history here.
-            receipts = []
+            # Receipts and automation results (notifications.py) bypassed the
+            # model; carry them into its next real turn. Stop at the latest
+            # ordinary assistant response to avoid replaying ones the model has
+            # already consumed. No raw tool history here.
+            receipts, results = [], []
             for message in reversed(await self.store.list_messages(thread.key, limit=100,
                                                                     newest=True)):
                 if message.role == Role.ASSISTANT:
-                    if not (message.raw or {}).get("deterministic_receipt"):
+                    raw = message.raw or {}
+                    text = "\n".join(str(b.get("text", "")) for b in message.blocks)
+                    if raw.get("deterministic_receipt"):
+                        receipts.append(text)
+                    elif isinstance(raw.get("automation_result"), dict):
+                        result = raw["automation_result"]
+                        results.append(f"[automation {result.get('schedule_id')}] {text}")
+                    else:
                         break
-                    receipts.append("\n".join(str(b.get("text", "")) for b in message.blocks))
+            prefix = ""
             if receipts:
-                req = replace(req, prompt="Completed approval receipts since your last response:\n"
-                              + "\n".join(reversed(receipts))
-                              + "\n\nCurrent turn:\n" + req.prompt)
+                prefix += ("Completed approval receipts since your last response:\n"
+                           + "\n".join(reversed(receipts)) + "\n\n")
+            if results:
+                prefix += ("Your automations created in this chat posted these results here "
+                           "since your last response:\n" + "\n".join(reversed(results)) + "\n\n")
+            if prefix:
+                req = replace(req, prompt=prefix + "Current turn:\n" + req.prompt)
         # This turn's own messages may already be saved by a failed attempt.
         current = set(run.trigger_event_ids)
         if (not req.session_id and not req.fresh_session

@@ -22,7 +22,8 @@ class AutomationTools:
                 name="automation_create", action="automation.create", risk=Risk.WRITE_INTERNAL,
                 description=("Schedule work for yourself: at each firing you receive `prompt` as a new "
                              "turn in the automation's own thread. Use for reminders, recurring "
-                             "checks, digests and follow-ups."),
+                             "checks, digests and follow-ups. Created from a chat, its `notify` "
+                             "results also come back to this chat."),
                 input_schema={
                     "type": "object",
                     "properties": {
@@ -68,6 +69,8 @@ class AutomationTools:
             name=args["name"], prompt=args["prompt"], spec=args["schedule"], timezone=tz,
             notify=args.get("notify", []), created_by=ctx.acting_as or ctx.user_id,
             next_run_at=next_run, one_shot=one_shot, created_at=now,
+            # Results come back to the chat that asked; none from other threads.
+            parent_thread_key=ctx.thread_key if ctx.thread_key.startswith("chat:") else None,
         )
         await self.store.create_schedule(schedule)
         self.scheduler.wake()
