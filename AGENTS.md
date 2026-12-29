@@ -47,6 +47,10 @@ Use an authenticated GitHub connection to read and update the project. With GitH
    - the branch name and commit SHA, or the pull request link.
 6. Merge into `main` (next section) and set the item to **Done**. State the merge and the deployment status separately.
 
+### Focused verification
+
+During triage, include a focused check and its working directory in the issue’s **How** section. During implementation, verify one main happy path and reproduce any reported bug. Reuse a single regression test when it covers both. For documentation or prompts, check the relevant links or rendered instructions. On retry, rerun the failing case and any checks affected by the repair. Report what ran and any unresolved failures. Leave the configured merge checks to the merge step.
+
 ### Merge into main
 
 - Work merges into `main` once its checks pass. An issue labelled `manual-test` merges only after the owner has verified it locally (see "Test locally" below).
