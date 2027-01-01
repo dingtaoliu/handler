@@ -27,6 +27,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from ...observability.logging import worker_event
 from ...types import utcnow
 from .service import MailboxService
 from .store import POLL_KIND, MailStore
@@ -116,13 +117,16 @@ class MailboxPoller:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
-                logger.exception("mailbox poll crashed", extra={"mailbox": mailbox.id})
+                logger.error("mailbox poll crashed", extra={"mailbox": mailbox.id})
                 return await self._failed(mailbox, "error", f"{type(exc).__name__}: {exc}")
         self._failures.pop(mailbox.id, None)
         pending = any(f.get("pending") for f in result.folders.values())
         # More waiting (a backfill or a burst): continue soon, not after a full interval.
         delay = 5.0 if pending else float(mailbox.poll_seconds)
         await self.mail.record_sync(mailbox.id, status="active", error=None, synced=True)
+        if mailbox.error_notified_at:
+            worker_event(logger, logging.INFO, "mailbox.recovered", "mailbox recovered",
+                         tenant=self.service.instance_name, mailbox=mailbox.id, status="active")
         if mailbox.status == "auth_failed":
             logger.info("mailbox login recovered", extra={"mailbox": mailbox.id})
         if result.fetched:
@@ -136,7 +140,7 @@ class MailboxPoller:
         failures = self._failures[mailbox.id] = self._failures.get(mailbox.id, 0) + 1
         delay = min(float(mailbox.poll_seconds) * (2 ** min(failures, 10)), MAX_BACKOFF_SECONDS)
         logger.warning("mailbox poll failed", extra={"mailbox": mailbox.id, "status": status,
-                                                     "error": error, "retry_in": delay})
+                                                     "retry_in": delay})
         first_auth_failure = status == "auth_failed" and mailbox.status != "auth_failed"
         await self.mail.record_sync(mailbox.id, status=status, error=error, synced=False)
         if first_auth_failure:
@@ -163,10 +167,9 @@ class MailboxPoller:
         if not await self.mail.claim_error_notice(mailbox.id):
             return
         short = " ".join(error.split())[:200]
-        logger.error("mailbox stuck", extra={
-            "tenant": getattr(self.service, "instance_name", "") or "main",
-            "mailbox": mailbox.id, "status": status, "error": short,
-            "since": mailbox.last_sync_at})
+        worker_event(logger, logging.ERROR, "mailbox.stalled", "mailbox stuck",
+                     tenant=self.service.instance_name, mailbox=mailbox.id,
+                     status=status, since=mailbox.last_sync_at)
         synced = (f"has not synced since {_parse(mailbox.last_sync_at):%Y-%m-%d %H:%M} UTC"
                   if mailbox.last_sync_at else "has not synced yet")
         await self._notify(mailbox, f"Mailbox {mailbox.email} {synced}: {short}")

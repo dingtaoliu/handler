@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
 
+from .observability.logging import worker_event
 from .types import utcnow
 
 logger = logging.getLogger("handler.runtime.sinks")
@@ -145,13 +146,12 @@ class Outbox:
                 retry_in = sink.retry.retry_in(attempts) if retryable else None
                 error = f"{type(exc).__name__}: {exc}"
                 await self.store.delivery_failed(row.sink, row.key, error, retry_in)
-                extra = {"sink": row.sink, "key": row.key, "attempts": attempts, "error": error[:500]}
-                if retry_in is None:
-                    # The stable message is the operator's log-based alert; the row
-                    # is kept for redeliver. Nobody else is notified.
-                    logger.error("delivery dead", extra={**extra, "tenant": self.tenant})
-                else:
-                    logger.warning("delivery failed, retrying", extra={**extra, "retry_in": retry_in})
+                dead = retry_in is None
+                worker_event(logger, logging.ERROR if dead else logging.WARNING,
+                             "delivery.dead" if dead else "delivery.retrying",
+                             "delivery dead" if dead else "delivery failed, retrying",
+                             tenant=self.tenant, sink=row.sink, key=row.key,
+                             attempts=attempts, retry_in=retry_in)
                 continue
             await self.store.delivery_succeeded(row.sink, row.key)
             delivered += 1

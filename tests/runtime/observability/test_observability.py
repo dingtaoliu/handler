@@ -290,3 +290,29 @@ def test_json_logging_includes_run_context():
     assert rows[1]["run_id"] == "run_9" and rows[1]["thread_key"] == "chat:u:c"
     assert rows[1]["msg"] == "inside 1" and {"ts", "level", "logger"} <= rows[1].keys()
     assert "ValueError" in rows[2]["exc_info"]
+
+
+def test_worker_json_is_correlated_and_excludes_private_data(caplog):
+    from handler.runtime.observability.logging import JsonFormatter, worker_event
+    from handler.runtime.run import log_run_failed
+
+    log = logging.getLogger("t.worker")
+    secret = "PRIVATE-password-body-attachment.eml"
+    token = set_current_run(RunContext("run_9", "mail:" + secret))
+    try:
+        with caplog.at_level(logging.INFO):
+            log_run_failed("main", "mail:" + secret, "mail", "run_9", 2, secret,
+                           ["evt_1"], attachments=[secret], body=secret)
+            for state, level in [("stalled", logging.ERROR), ("recovered", logging.INFO)]:
+                worker_event(log, level, "mailbox." + state, "mailbox " + state,
+                             mailbox="mbx_1", tenant="main", password=secret)
+    finally:
+        reset_current_run(token)
+    lines = [JsonFormatter().format(r) for r in caplog.records if hasattr(r, "correlation_id")]
+    assert secret not in "".join(lines)
+    failed, stalled, recovered = map(json.loads, lines)
+    assert failed["event"] == "run.failed" and failed["msg"] == "run failed"
+    assert failed["run_id"] == "run_9" and failed["event_ids"] == ["evt_1"]
+    assert stalled["severity"] == stalled["level"] == "ERROR"
+    assert recovered["component"] == "mailbox" and recovered["severity"] == "INFO"
+    assert stalled["correlation_id"] == recovered["correlation_id"] != failed["correlation_id"]

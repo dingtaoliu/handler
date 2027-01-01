@@ -197,3 +197,34 @@ A thread with no owner behaves like any shared thread:
 A thread created by a per-user note keeps that first owner; later merchant-wide events
 join it unchanged. Over a plan's limit, either shape is held with a 2xx
 (`plan-limits.md`).
+
+## Worker events (#23)
+
+Filter JSON lines by `event`. Existing message and level filters still work.
+`severity` mirrors `level`. The component is the first part of the event name.
+Use `tenant` and `correlation_id` to group records for a run, delivery,
+mailbox, source within a run, or platform provisioning target.
+
+- `run.retrying` and `delivery.retrying` are warnings. Terminal failures emit
+  `run.failed` and `delivery.dead` at ERROR.
+- `mailbox.stalled` fires once after two hours of polling errors. The persisted
+  notice survives restart. The first successful poll clears it and emits
+  `mailbox.recovered`. Later episodes reuse the mailbox correlation ID.
+- `receipt.missing` warns about each missing or unverified mail outcome after
+  completion. A write receipt recording failure emits ERROR with
+  `status=record_failed`. See [task outcomes](task-outcomes.md).
+- `provisioning.failed` covers errors handling authenticated tenant PUTs
+  after request parsing, including validation and registry conflicts.
+
+The logs retain Handler-generated run, source and mailbox IDs. Composite
+thread and delivery keys and platform merchant IDs become 24 hex characters
+of SHA-256. The legacy error field reads `[redacted]`. Use the authorized
+run or delivery record for details. Payloads and exceptions stay out of
+these events.
+
+Synthetic excerpts from one mailbox episode
+
+```jsonl
+{"msg":"mailbox stuck","level":"ERROR","event":"mailbox.stalled","severity":"ERROR","component":"mailbox","tenant":"main","mailbox":"mbx_1","correlation_id":"ab01cd23ef45ab01cd23ef45"}
+{"msg":"mailbox recovered","level":"INFO","event":"mailbox.recovered","severity":"INFO","component":"mailbox","tenant":"main","mailbox":"mbx_1","correlation_id":"ab01cd23ef45ab01cd23ef45"}
+```

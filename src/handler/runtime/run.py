@@ -49,7 +49,8 @@ from .observability.recorder import RawSink, StepRecorder
 from .settings import EfficiencySettings, HarnessNotAllowed, SettingsService, check_harness
 from .sinks import RUN_FINISHED, DomainEvent
 from .tasks import publish_task
-from .task_outcomes import bind_run_task, source_note
+from .observability.logging import worker_event
+from .task_outcomes import bind_run_task, communication_sources, source_note, sources_view
 from .store.base import Store
 from .uploads import UploadedFile, UploadStore
 from .types import (
@@ -478,10 +479,9 @@ def log_run_failed(tenant: str | None, thread_key: str, thread_type: Any, run_id
     events can be run again with POST /api/runs/{run_id}/replay (or, for the
     chat owner, /retry).
     """
-    logger.error("run failed", extra={
-        "tenant": tenant or "main", "thread_key": thread_key, "thread_type": str(thread_type),
-        "run_id": run_id, "attempts": attempts, "error": (error or "")[:500],
-        "event_ids": list(event_ids), **extra})
+    worker_event(logger, logging.ERROR, "run.failed", "run failed", tenant=tenant,
+                 thread_key=thread_key, thread_type=str(thread_type), run_id=run_id,
+                 attempts=attempts, event_ids=list(event_ids), **extra)
 
 
 class RunExecutor:
@@ -883,6 +883,18 @@ class RunExecutor:
             )
             if not ok:
                 raise LeaseLost(thread.key)
+            source_ids = [eid for eid, _ in communication_sources(events)]
+            if source_ids:
+                try:
+                    for source in await sources_view(self.store, source_ids):
+                        if source["state"] in ("missing", "unverified"):
+                            worker_event(logger, logging.WARNING, "receipt.missing",
+                                         "receipt missing", tenant=self.config.instance_name,
+                                         run_id=run.id, event_id=source["event_id"],
+                                         status=source["state"])
+                except Exception:
+                    # Never retry a committed turn because of an observation.
+                    logger.warning("could not check source receipts")
             logger.info("run completed", extra={"cost_usd": cost, "output_tokens": usage.output_tokens})
             self._publish(thread.key, run.id, "run_finished",
                           {"status": "completed", "text": final_text, "cost_usd": cost,
@@ -1360,8 +1372,9 @@ class RunExecutor:
         failed = await self.store.fail(lease, run.error, retry_in, run_id=run.id,
                                        event_ids=run.trigger_event_ids)
         if retry_in is not None:
-            logger.warning("run failed, will retry", extra={"error": run.error,
-                                                            "retry_in": retry_in})
+            worker_event(logger, logging.WARNING, "run.retrying", "run failed, will retry",
+                         tenant=self.config.instance_name, run_id=run.id, attempts=attempt,
+                         retry_in=retry_in, thread_key=thread.key, event_ids=run.trigger_event_ids)
         elif failed:
             log_run_failed(self.config.instance_name, thread.key, thread.type, run.id,
                            attempt, run.error, run.trigger_event_ids)

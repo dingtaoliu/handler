@@ -265,7 +265,7 @@ class MailboxService:
                             raise
                         # The Sent cursor fails on its own; the inbox keeps syncing.
                         logger.warning("mailbox folder sync failed", extra={
-                            "mailbox": mailbox.id, "folder": folder, "error": error})
+                            "mailbox": mailbox.id})
                         result.folders[folder] = {"error": error}
                         continue
                     await self.mail.folder_checked(mailbox.id, folder)

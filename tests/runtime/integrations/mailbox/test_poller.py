@@ -52,6 +52,7 @@ async def test_stuck_mailbox_notifies_once_per_error_episode(env, caplog):
     await env.store.create_user(User("boss", "Boss", role="admin"))
     await env.store.create_user(User("clerk", "Clerk"))
     mailbox = await env.add_mailbox(owner_user_id=None)  # no targets: the admins
+    caplog.set_level("INFO", logger="handler.runtime.mailbox")
     notes, wall = Notes(), [utcnow()]
     make = lambda: MailboxPoller(env.service, env.mail_store, notifier=notes,  # noqa: E731
                                  clock=Clock(), wall=lambda: wall[0])
@@ -70,13 +71,15 @@ async def test_stuck_mailbox_notifies_once_per_error_episode(env, caplog):
     assert "has not synced since" in message and "too large" in message
     record = stuck()[0]
     assert record.levelname == "ERROR" and record.mailbox == mailbox.id
-    assert record.status == "error" and record.since and "too large" in record.error
+    assert record.status == "error" and record.since and record.error == "[redacted]"
     wall[0] += timedelta(hours=3)
     await make().poll_due(mailbox.id)  # still broken, after a restart: nothing new
     assert len(notes.sent) == 1 and len(stuck()) == 1
     env.transport.fail_with = None
     await poller.poll_due(mailbox.id)  # recovered: a new episode can notify again
     assert (await env.mail_store.get_mailbox(mailbox.id)).error_notified_at is None
+    recovered, = [r for r in caplog.records if getattr(r, "event", "") == "mailbox.recovered"]
+    assert recovered.correlation_id == record.correlation_id
     env.transport.fail_with = MailError("connection reset")
     wall[0] = utcnow() + timedelta(hours=2, minutes=1)
     await poller.poll_due(mailbox.id)

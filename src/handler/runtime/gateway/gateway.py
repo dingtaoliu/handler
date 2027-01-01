@@ -12,6 +12,7 @@ from typing import Any
 
 from .. import main_limits
 from ..context import RunContext, reset_current_run, set_current_run
+from ..observability.logging import worker_event
 from ..task_outcomes import capture_receipt
 from ..types import (
     Approval,
@@ -163,7 +164,8 @@ class Gateway:
         except Exception:
             # Business actions may already have run. Do not turn a reporting
             # failure into a retryable action error (and duplicate its effects).
-            log.exception("Could not record task receipt for %s", tool)
+            worker_event(log, logging.ERROR, "receipt.missing", "receipt missing",
+                         run_id=ctx.run_id, status="record_failed")
 
     async def _call(
         self, ctx: RunContext, tool_name: str, args: dict[str, Any] | None

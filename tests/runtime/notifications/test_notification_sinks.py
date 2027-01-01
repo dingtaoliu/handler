@@ -278,9 +278,9 @@ async def test_terminal_failure_notifies_nobody_and_logs_one_alert(store, tmp_pa
     (run,) = await store.list_runs(key)
     (event,) = [e for e, _ in await store.list_events()]
     assert alert.levelname == "ERROR" and alert.tenant == "main"
-    assert alert.thread_key == key and alert.thread_type == str(thread_type)
+    assert alert.thread_key != key and alert.thread_type == str(thread_type)
     assert alert.run_id == run.id and alert.attempts == 1
-    assert "model exploded" in alert.error and alert.event_ids == [event.id]
+    assert alert.error == "[redacted]" and alert.event_ids == [event.id]
     thread = await store.get_thread(key)
     assert not thread.dead and thread.pending_since is None and thread.attempts == 0
     assert "model exploded" in thread.last_error  # kept for debugging

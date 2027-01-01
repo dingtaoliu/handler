@@ -8,6 +8,7 @@ generated admin key, returned once when the tenant is created.
 from __future__ import annotations
 
 import hmac
+import logging
 import secrets as token_source
 from typing import Any
 
@@ -15,6 +16,7 @@ from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..observability.logging import worker_event
 from ..settings import HarnessName, HarnessNotAllowed, check_harness
 from .host import TenantHost
 from .registry import TenantRegistry
@@ -72,6 +74,14 @@ def platform_router(registry: TenantRegistry, host: TenantHost, platform_key: st
                          authorization: str | None = Header(None)):
         """Create the merchant's tenant, or change the supplied fields. Safe to repeat."""
         check(authorization)
+        try:
+            return await provision(merchant_id, body)
+        except Exception:
+            worker_event(logging.getLogger(__name__), logging.ERROR, "provisioning.failed",
+                         "provisioning failed", tenant="platform", merchant_id=merchant_id)
+            raise
+
+    async def provision(merchant_id: int, body: TenantBody):
         if merchant_id < 1:
             raise HTTPException(422, "merchant id must be positive")
         for supplied, allowed, label in ((body.config, CONFIG_KEYS, "config"),

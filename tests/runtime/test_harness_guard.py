@@ -189,7 +189,7 @@ async def test_startup_sweeps_threads_an_older_release_parked(store, tmp_path, m
     with caplog.at_level("ERROR", logger="handler.runtime.run"):
         await _wire(tmp_path, monkeypatch, store, [], NATIVE)
     (alert,) = [r for r in caplog.records if r.message == "run failed"]
-    assert alert.thread_key == key and alert.thread_type == "email" and alert.attempts == 2
+    assert alert.thread_key != key and alert.thread_type == "email" and alert.attempts == 2
     assert alert.event_ids == [queued.id] and alert.failed_before_upgrade is True
     thread = await store.get_thread(key)
     assert not thread.dead and await store.pending_events(key) == []
