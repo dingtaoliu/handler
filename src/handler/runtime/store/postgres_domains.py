@@ -31,7 +31,7 @@ from ..types import (
     new_id,
 )
 from .due_work import APPROVAL_EXPIRE, QUESTION_EXPIRE, SCHEDULE_FIRE, pg_set_due, schedule_due
-from .postgres import _insert, _put_event
+from .postgres import _insert
 from . import sqlite as _sqlite  # noqa: F401  (sqlite_memory needs sqlite imported first)
 from .sqlite_memory import Notification
 from .sqlite_users import ROLES, User, UserToken, check_user, hash_token, new_token
@@ -155,17 +155,17 @@ class ScheduleMixin(_Rows):
                 return False
             await self._schedule_due(conn, schedule.id, next_run_at)
             released: list = []
-            routed = await _put_event(conn, event, thread, self._clock(), self._plan_limits(),
-                                      released, self._due_table)
-            if released or (routed and not isinstance(routed, OverLimit)):
+            pairs: list = []
+            routed = await self._put_planned(conn, event, thread, released, pairs)
+            if released or pairs:
                 await self._notify(conn)
         self._due_written()
         self._announce_released(released)
         if isinstance(routed, OverLimit):
             return routed
         self._wake.set()
-        if routed:
-            announce_routed(self, event, thread)
+        for pair in pairs:
+            announce_routed(self, *pair)
         return True
 
 

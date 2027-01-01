@@ -1,5 +1,19 @@
 # Handoff: handler rebuild
 
+## 2027-01-01 Mail and schedules through shared automation policies (#19, not deployed)
+
+- `mail.received`, `mail.sent`, legacy `email.received` and `automation.fired`
+  are planned by one function (`event_rules.plan`) in both stores' `put` and
+  `fire_schedule`. A rule's action can name a catalog skill
+  (`{"type":"skill","skill":...}`) and be scoped to a mailbox or schedule. See
+  [event-rules.md](event-rules.md#one-dispatch-path-for-live-and-scheduled-inputs-19).
+- Cutover without dual runs: the mail switch as before (now also for `mail.sent`);
+  a schedule with a matching rule skips its own prompt run, others run as before.
+- `_action` records trust, direction, owner and mailbox or schedule. `mail.sent`
+  action threads (`...:observe_<id>`) can't send, draft or notify (gateway floor).
+  A rule skill that can't run fails the run explicitly, without retries.
+- `event_rules` gains `skill` and `scope` columns, added on first use (no migration).
+
 ## 2027-01-01 Copies of one email across connected accounts (#17, not deployed)
 
 - Every copy stays in its own account, and one copy per logical message and

@@ -126,6 +126,8 @@ ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("threads", "context_hash", "TEXT"),
     ("runs", "cancel_requested_at", "TEXT"),
     ("runs", "cancel_requested_by", "TEXT"),
+    ("event_rules", "skill", "TEXT"),
+    ("event_rules", "scope", "TEXT"),
 ]
 # Indexes on added columns, created once the columns exist.
 ADDED_INDEXES = [
@@ -224,42 +226,51 @@ class SQLiteCore(DueWriter, SQLiteUsage):
 
         return await self._call(write)
 
-    async def put(self, event: Event, thread: ThreadSpec | None) -> bool:
-        def insert(db, event, thread):
-            values = _values(event)
-            values["thread_key"] = thread.key if thread else event.thread_key
-            values["status"] = (
-                EventStatus.ROUTED.value if thread else EventStatus.IGNORED.value
+    def _insert_routed(self, db, event: Event, thread: ThreadSpec | None) -> bool:
+        """Insert one event idempotently and route its thread; False if a duplicate."""
+        values = _values(event)
+        values["thread_key"] = thread.key if thread else event.thread_key
+        values["status"] = (
+            EventStatus.ROUTED.value if thread else EventStatus.IGNORED.value
+        )
+        columns = ", ".join(values)
+        placeholders = ", ".join(f":{name}" for name in values)
+        inserted = db.execute(
+            f"INSERT INTO events ({columns}) VALUES ({placeholders}) "
+            "ON CONFLICT(idempotency_key) DO NOTHING", values,
+        ).rowcount
+        if not inserted:
+            return False
+        if thread is not None:
+            now = _timestamp(self._clock())
+            db.execute(
+                "INSERT INTO threads "
+                "(key, type, lane, owner_user_id, harness, model, priority, "
+                "created_at, pending_since) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET "
+                "pending_since = COALESCE(threads.pending_since, excluded.pending_since)",
+                (thread.key, thread.type.value, thread.lane.value,
+                 thread.owner_user_id, thread.harness, thread.model,
+                 thread.priority, now, now),
             )
-            columns = ", ".join(values)
-            placeholders = ", ".join(f":{name}" for name in values)
-            inserted = db.execute(
-                f"INSERT INTO events ({columns}) VALUES ({placeholders}) "
-                "ON CONFLICT(idempotency_key) DO NOTHING", values,
-            ).rowcount
-            if not inserted:
-                return False
-            if thread is not None:
-                now = _timestamp(self._clock())
-                db.execute(
-                    "INSERT INTO threads "
-                    "(key, type, lane, owner_user_id, harness, model, priority, "
-                    "created_at, pending_since) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
-                    "ON CONFLICT(key) DO UPDATE SET "
-                    "pending_since = COALESCE(threads.pending_since, excluded.pending_since)",
-                    (thread.key, thread.type.value, thread.lane.value,
-                     thread.owner_user_id, thread.harness, thread.model,
-                     thread.priority, now, now),
-                )
-            return True
+        return True
+
+    def _put_planned(self, db, event: Event, thread: ThreadSpec | None) -> list:
+        """The input and its rule launches (event_rules.plan), inside the caller's
+        transaction. Returns the inserted (event, spec) pairs; [] for a duplicate."""
+        scope = selector(event, thread)
+        rows = db.execute(MATCH, (*scope, *scope[:2])).fetchall() if scope else []
+        exists = thread is not None and db.execute(
+            "SELECT 1 FROM threads WHERE key = ?", (thread.key,)).fetchone() is not None
+        original, launches = plan(event, thread, rows, thread_exists=exists)
+        if not self._insert_routed(db, *original):
+            return []
+        return [original] + [pair for pair in launches if self._insert_routed(db, *pair)]
+
+    async def put(self, event: Event, thread: ThreadSpec | None) -> bool:
         def write(db):
             with _transaction(db):
-                scope = selector(event, thread)
-                rows = db.execute(MATCH, (*scope, *scope[:2])).fetchall() if scope else []
-                original, launches = plan(event, thread, rows)
-                if not insert(db, *original):
-                    return []
-                return [original] + [pair for pair in launches if insert(db, *pair)]
+                return self._put_planned(db, event, thread)
 
         inserted = await self._call(write)
         if inserted:

@@ -12,3 +12,6 @@ CREATE TABLE IF NOT EXISTS managed_email (
     source TEXT NOT NULL,
     PRIMARY KEY (owner_id, source)
 );
+-- #19: a rule may run a catalog skill and be scoped to one mailbox or schedule.
+ALTER TABLE event_rules ADD COLUMN IF NOT EXISTS skill TEXT;
+ALTER TABLE event_rules ADD COLUMN IF NOT EXISTS scope TEXT;

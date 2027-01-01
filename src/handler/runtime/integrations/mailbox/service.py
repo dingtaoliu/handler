@@ -528,9 +528,12 @@ class MailboxService:
             should_wake = False
             await self.mail.release_claim(ident.logical_id, direction, claim["token"])
             claim = None
-        route = False
-        if observe and await self.store.get_thread(key) is not None:
-            route = self._wake_allowed(mailbox)
+        # `route`: the observation is offered to the store, which runs the owner's
+        # managed rules on it or (legacy) routes it only to an existing thread.
+        route = known = False
+        if observe:
+            known = await self.store.get_thread(key) is not None
+            route = self._wake_allowed(mailbox) if known else True
             if not route:
                 logger.warning("mailbox wake limit reached; sent mail observed without "
                                "waking", extra={"mailbox": mailbox.id,
@@ -550,7 +553,7 @@ class MailboxService:
             "refs": parsed.references, "date": date, "direction": direction, "origin": origin,
             "body_text": parsed.body_text, "body_truncated": parsed.body_truncated,
             "attachments": attachments, "size": size if size is not None else len(raw),
-            "saved_dir": saved_dir, "woke": should_wake or route,
+            "saved_dir": saved_dir, "woke": should_wake or (route and known),
             "logical_id": ident.logical_id, "content_sha256": content,
             "disposition": disposition, "original_id": original_id,
             "revision_of": ident.revision_of,
@@ -599,8 +602,7 @@ class MailboxService:
         full["disposition"] = ("revision" if full.get("revision_of") else "original")
         full["original_id"] = None
         await self.mail.set_disposition(row["id"], full["disposition"], None)
-        route = direction == "in" or await self.store.get_thread(
-            thread_key(mailbox.id, full["conversation_id"])) is not None
+        route = True  # the store routes a legacy observation only to an existing thread
         unreadable = (full.get("body_text") or "").startswith("[Message too large to read")
         return await self._emit(mailbox, full, claim, route=route, headers_only=unreadable,
                                 unreadable=unreadable)
@@ -651,7 +653,8 @@ class MailboxService:
                           owner_user_id=mailbox.owner_user_id, harness=harness)
         if direction == "out":
             # Stored on the conversation's thread key; routed (a run) only when the
-            # agent already has that thread.
+            # agent already has that thread (event_rules.ROUTE_IF_THREAD_EXISTS),
+            # or to the owner's managed rules.
             await self.store.put(event, spec if route else None)
             await self.mail.finish_claim(row["logical_id"], direction, claim["token"])
             logger.info("mail sent observed", extra={"mailbox": mailbox.id,

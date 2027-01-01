@@ -1,5 +1,6 @@
 """The `mailbox` integration on a multi-instance host: wiring, API, isolation."""
 import asyncio
+import json
 from datetime import datetime, timezone
 
 import pytest
@@ -257,3 +258,199 @@ async def test_api_never_returns_secrets_and_instances_are_isolated(tmp_path, mo
         assert await bss_store.get_secret(stored[0].secret_ref) is None
         manifest = await client.get("/i/bss/api/ui/manifest", headers=headers("bss"))
         assert any(e["id"] == "mailboxes" for e in manifest.json()["entries"])
+
+
+# ---- shared automation policies (issue #19, docs/rebuild/event-rules.md) ----
+
+async def test_live_and_scheduled_inputs_run_one_shared_skill(env, tmp_path):
+    """mail.received, mail.sent and automation.fired reach the same catalog skill
+    through one dispatch path: one run per claim, trust kept on retry, no reply
+    from sent mail, no legacy run beside a rule, legacy kept as the fallback."""
+    import httpx
+    from fastapi import FastAPI
+
+    from handler.runtime.auth import Authenticator
+    from handler.runtime.bus import RunEventBus
+    from handler.runtime.context import RunContext
+    from handler.runtime.gateway.base import ToolSpec
+    from handler.runtime.gateway.policy import GrantPolicy
+    from handler.runtime.harness.base import HarnessError, RunEvent, RunEventKind
+    from handler.runtime.memory import MemoryTools
+    from handler.runtime.observability.pricing import PriceTable
+    from handler.runtime.run import OBSERVATION_TEXT, RunConfig, RunExecutor
+    from handler.runtime.settings import SettingsService
+    from handler.runtime.skills import SkillCatalog, SkillManifest
+    from handler.runtime.store.sqlite_users import User
+    from handler.runtime.types import (
+        Decision,
+        Event,
+        Lane,
+        Risk,
+        RunStatus,
+        Schedule,
+        StepKind,
+        ThreadSpec,
+        ThreadType,
+    )
+    from handler.runtime.web.event_rules import event_rules_router
+
+    store, owner = env.store, "7"
+    await store.create_user(User(owner, "Owner"))
+    settings = SettingsService(store)
+    settings.skill_catalog = SkillCatalog([("sample", SkillManifest(
+        name="mail-policy", version="1.0", thread_types=("mail", "automation"),
+        instructions="Classify the input and record what it changes."))])
+    primary = await env.add_mailbox(wake_mode="triage", sync_sent=True, sent_folder="Sent")
+    copy = await env.add_mailbox(label="Copy", email="sales2@example.cn",
+                                 username="sales2@example.cn", wake_mode="triage")
+    daily = Schedule(name="Daily mail review", prompt="Legacy prompt", spec="every 1h",
+                     created_by=owner, next_run_at=datetime(2027, 1, 1, tzinfo=timezone.utc))
+    legacy = Schedule(name="Legacy report", prompt="Legacy only", spec="every 1h",
+                      created_by=owner, next_run_at=datetime(2027, 1, 1, tzinfo=timezone.utc))
+    broken = Schedule(name="Retired skill", prompt="Legacy", spec="every 1h",
+                      created_by=owner, next_run_at=datetime(2027, 1, 1, tzinfo=timezone.utc))
+    for schedule in (daily, legacy, broken):
+        await store.create_schedule(schedule)
+
+    api = FastAPI()
+    api.include_router(event_rules_router(store, Authenticator(store, admin_key="k")))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://t",
+                                 headers={"Authorization": "Bearer k",
+                                          "X-Handler-User": owner}) as client:
+        skill = {"type": "skill", "skill": "mail-policy"}
+        for kind, scope in (("mail.received", None), ("mail.sent", None)):
+            made = await client.post("/api/event-rules", json={
+                "source": "mailbox", "kind": kind, "enabled": True, "action": skill,
+                "scope": scope})
+            assert made.status_code == 201, made.text
+        made = await client.post("/api/event-rules", json={
+            "source": "scheduler", "kind": "automation.fired", "enabled": True,
+            "action": skill, "scope": {"schedule_id": daily.id}})
+        assert made.json()["scope"] == {"schedule_id": daily.id}
+        assert made.json()["action"] == {**skill, "prompt": ""}
+        assert (await client.post("/api/event-rules", json={
+            "source": "scheduler", "kind": "automation.fired", "enabled": True,
+            "action": {"type": "skill", "skill": "retired-skill"},
+            "scope": {"schedule_id": broken.id}})).status_code == 201
+        bad = await client.post("/api/event-rules", json={
+            "source": "mailbox", "kind": "mail.sent", "enabled": True, "action": skill,
+            "scope": {"schedule_id": daily.id}})
+        assert bad.status_code == 422
+        # Cutover for mail: the managed switch replaces the legacy mail thread.
+        assert (await client.put("/api/event-rules/managed-email/mailbox",
+                                 json={"enabled": True})).is_success
+
+    # Live inputs: one inbound message delivered to two connected accounts, and
+    # one message a person sent from their own client.
+    inbound = make_mail(subject="RFQ 304 pipe", message_id="<rfq-1@client.cn>")
+    assert await env.service.ingest(primary, inbound, folder="INBOX", uidvalidity=1, uid=1,
+                                    wake=True) == "woke"
+    assert await env.service.ingest(copy, inbound, folder="INBOX", uidvalidity=1, uid=1,
+                                    wake=True) == "copy"
+    sent = make_mail(subject="Re: RFQ 304 pipe", sender="sales@example.cn",
+                     to="buyer@client.cn", in_reply_to="<rfq-1@client.cn>",
+                     message_id="<reply-1@example.cn>", body="Quote attached.")
+    assert await env.service.ingest(primary, sent, folder="Sent", uidvalidity=1, uid=2,
+                                    wake=True) == "observed"
+    # Scheduled inputs, through the schedule's own atomic fire.
+    for schedule in (daily, legacy, broken):
+        event = Event(type="automation.fired", source="scheduler",
+                      payload={"schedule_id": schedule.id, "name": schedule.name,
+                               "prompt": schedule.prompt, "notify": []},
+                      idempotency_key=f"automation:{schedule.id}:1", thread_key=
+                      f"automation:{schedule.id}", user_id=owner)
+        spec = ThreadSpec(f"automation:{schedule.id}", ThreadType.AUTOMATION, Lane.BACKGROUND,
+                          owner_user_id=owner, harness="fake")
+        assert await store.fire_schedule(schedule, schedule.next_run_at, None, event, spec)
+
+    class Fake:
+        name = "fake"
+
+        def __init__(self):
+            self.requests, self.failed = [], set()
+
+        async def run(self, req):
+            self.requests.append(req)
+            if req.thread_key.startswith("mail:") and req.thread_key not in self.failed:
+                self.failed.add(req.thread_key)
+                raise HarnessError("provider hiccup", retryable=True)
+            yield RunEvent(RunEventKind.FINAL, {"text": "noted"})
+
+        async def interrupt(self, run_id):
+            pass
+
+    harness = Fake()
+    executor = RunExecutor(store, {"fake": harness, "codex": harness}, RunEventBus(),
+                           RunConfig(data_dir=tmp_path / "data", heartbeat_seconds=0.01,
+                                     max_attempts=3, retry_backoff_seconds=(0.0,)),
+                           PriceTable([]), settings=settings,
+                           memory_tools=MemoryTools(store, settings))
+    for _ in range(3):  # the failed first attempt is claimed again
+        for lease in await store.claim("worker", Lane.BACKGROUND, 10, 60):
+            await executor.execute(lease)
+
+    threads = await store._call(lambda db: [dict(r) for r in db.execute(
+        "SELECT key FROM threads ORDER BY key")])
+    keys = [row["key"] for row in threads]
+    mail_keys = [k for k in keys if k.startswith("mail:")]
+    # No legacy mail thread (managed), one action per claim, one observation.
+    assert len(mail_keys) == 2, keys
+    action = next(k for k in mail_keys if ":action_" in k)
+    observe = next(k for k in mail_keys if ":observe_" in k)
+    assert all(k.startswith(f"mail:{owner}:") for k in mail_keys)
+    # The daily schedule's rule replaced its legacy run; the other stays legacy.
+    assert f"automation:{daily.id}" not in keys and f"automation:{legacy.id}" in keys
+    scheduled = [k for k in keys if k.startswith(f"automation:{owner}:action_")]
+    assert len(scheduled) == 2  # daily and broken
+
+    events = {row["thread_key"]: json.loads(row["payload"])
+              for row in await env.events() if row["source"] == "automation"}
+    daily_key = next(k for k in scheduled if events[k]["_action"]["schedule_id"] == daily.id)
+    broken_key = next(k for k in scheduled if k != daily_key)
+    by_key: dict = {}
+    for req in harness.requests:
+        by_key.setdefault(req.thread_key, []).append(req)
+    assert len(by_key[action]) == 2  # failed once, retried once
+    assert len(by_key[observe]) == 2
+    assert len(by_key[daily_key]) == 1
+    skill_text = "# Skill: mail-policy (v1.0)"
+    for key in (action, observe, daily_key):
+        assert all(skill_text in req.instructions for req in by_key[key])
+        assert by_key[key][-1].prompt.startswith("Apply the skill mail-policy")
+    assert skill_text not in by_key[f"automation:{legacy.id}"][0].instructions
+    assert OBSERVATION_TEXT in by_key[observe][0].prompt
+    assert OBSERVATION_TEXT not in by_key[action][0].prompt
+
+    # Dispatch records: original trust, direction and account scope.
+    assert events[action]["_action"].items() >= {
+        "trust": "external", "direction": "in", "skill": "mail-policy", "owner": owner,
+        "mailbox_id": primary.id, "kind": "mail.received"}.items()
+    assert events[observe]["_action"]["direction"] == "out"
+    assert events[daily_key]["_action"]["trust"] == "internal"
+    # One event per logical message: the second account's copy added nothing.
+    mail_events = [row for row in await env.events() if row["type"] == "mail.received"]
+    assert len(mail_events) == 2  # the original (unrouted) and its one action
+
+    # Retry kept external trust: the same untrusted thread, so outward calls ask.
+    runs = sorted(await store.list_runs(action), key=lambda r: r.started_at)
+    assert [r.status for r in runs] == [RunStatus.FAILED, RunStatus.COMPLETED]
+    steps = [s for s in await store.list_steps(runs[-1].id) if s.kind == StepKind.SKILLS]
+    assert steps[0].data["skills"][0].items() >= {"name": "mail-policy",
+                                                  "source": "rule"}.items()
+    policy = GrantPolicy({"actions": {"mail.send": "allow", "notify.send": "allow"}})
+
+    async def noop(ctx, args):
+        return None
+    send = ToolSpec("mail_send", "mail.send", Risk.WRITE_EXTERNAL, "", {}, noop)
+    notify = ToolSpec("notify", "notify.send", Risk.WRITE_INTERNAL, "", {}, noop)
+    retried = RunContext(run_id=runs[-1].id, thread_key=action, user_id=owner)
+    assert policy.decide(retried, send, {})[0] == Decision.ASK
+    # Sent mail never leads to a reply, a send or a notification.
+    watched = RunContext(run_id="r", thread_key=observe, user_id=owner)
+    assert policy.decide(watched, send, {})[0] == Decision.DENY
+    assert policy.decide(watched, notify, {})[0] == Decision.DENY
+
+    # A rule whose skill the catalog no longer has fails explicitly, once.
+    (failed,) = await store.list_runs(broken_key)
+    assert failed.status == RunStatus.FAILED and "retired-skill" in failed.error
+    assert len(by_key.get(broken_key, [])) == 0

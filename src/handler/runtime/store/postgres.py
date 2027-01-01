@@ -558,27 +558,39 @@ class PostgresCore(DueWriter, PostgresUsage):
     def _plan_limits(self) -> PlanLimits | None:
         return self.limits.current if self.limits is not None else None
 
+    async def _put_planned(self, conn: AsyncConnection, event: Event,
+                           thread: ThreadSpec | None, released: list,
+                           routed: list) -> bool | OverLimit:
+        """The input and its rule launches (event_rules.plan) in the caller's
+        transaction; appends the routed (event, spec) pairs to `routed`."""
+        scope = selector(event, thread)
+        rows = []
+        if scope:
+            cursor = await conn.execute(MATCH.replace("?", "%s"), (*scope, *scope[:2]))
+            rows = await cursor.fetchall()
+        exists = False
+        if thread is not None:
+            cursor = await conn.execute("SELECT 1 FROM threads WHERE key = %s", (thread.key,))
+            exists = await cursor.fetchone() is not None
+        original, launches = plan(event, thread, rows, thread_exists=exists)
+        now, limits = self._clock(), self._plan_limits()
+        stored = await _put_event(conn, *original, now, limits, released, self._due_table)
+        if stored and not isinstance(stored, OverLimit):
+            routed.append(original)
+            for pair in launches:
+                result = await _put_event(conn, *pair, now, limits, released, self._due_table)
+                if isinstance(result, OverLimit):
+                    if original[1] is None:
+                        stored = result
+                elif result:
+                    routed.append(pair)
+        return stored
+
     async def put(self, event: Event, thread: ThreadSpec | None) -> bool | OverLimit:
         released: list[tuple[Event, ThreadSpec]] = []
         routed = []
         async with self._conn() as conn:
-            scope = selector(event, thread)
-            rows = []
-            if scope:
-                cursor = await conn.execute(MATCH.replace("?", "%s"), (*scope, *scope[:2]))
-                rows = await cursor.fetchall()
-            original, launches = plan(event, thread, rows)
-            now, limits = self._clock(), self._plan_limits()
-            stored = await _put_event(conn, *original, now, limits, released, self._due_table)
-            if stored and not isinstance(stored, OverLimit):
-                routed.append(original)
-                for pair in launches:
-                    result = await _put_event(conn, *pair, now, limits, released, self._due_table)
-                    if isinstance(result, OverLimit):
-                        if original[1] is None:
-                            stored = result
-                    elif result:
-                        routed.append(pair)
+            stored = await self._put_planned(conn, event, thread, released, routed)
             if routed or released:
                 await self._notify(conn)
         self._announce_released(released)

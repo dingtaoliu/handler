@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Any
 
 from .tasks import announce_routed
-from ..types import Event, EventStatus, Schedule, ThreadSpec
+from ..types import Event, Schedule, ThreadSpec
 from .due_work import SCHEDULE_FIRE, schedule_due, sqlite_set_due
 from .sqlite import _insert, _record, _timestamp, _transaction, _values
 
@@ -120,34 +120,17 @@ class ScheduleMixin:
                     return False
                 sqlite_set_due(db, SCHEDULE_FIRE, schedule.id, next_run_at, self._clock())
 
-                # SQLiteCore.put's insert and routing logic, in this transaction
-                # so the event and the schedule advance commit together.
-                values = _values(event)
-                values["thread_key"] = thread.key
-                values["status"] = EventStatus.ROUTED.value
-                columns = ", ".join(values)
-                placeholders = ", ".join(f":{name}" for name in values)
-                inserted = db.execute(
-                    f"INSERT INTO events ({columns}) VALUES ({placeholders}) "
-                    "ON CONFLICT(idempotency_key) DO NOTHING", values,
-                ).rowcount
-                if inserted:
-                    now = _timestamp(self._clock())
-                    db.execute(
-                        "INSERT INTO threads "
-                        "(key, type, lane, owner_user_id, harness, model, priority, "
-                        "created_at, pending_since) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
-                        "ON CONFLICT(key) DO UPDATE SET "
-                        "pending_since = COALESCE(threads.pending_since, excluded.pending_since)",
-                        (thread.key, thread.type.value, thread.lane.value,
-                         thread.owner_user_id, thread.harness, thread.model,
-                         thread.priority, now, now),
-                    )
+                # SQLiteCore.put's planning (rules, cutover), insert and routing,
+                # in this transaction so the event and the schedule advance
+                # commit together.
+                routed.extend(self._put_planned(db, event, thread))
                 return True
 
+        routed: list = []
         fired = await self._call(write)
         if fired:
             self._due_written()
             self._wake.set()
-            announce_routed(self, event, thread)
+            for pair in routed:
+                announce_routed(self, *pair)
         return fired

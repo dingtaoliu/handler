@@ -74,7 +74,9 @@ def automation_dashboard_router(store: AutomationStore, auth: Authenticator, set
                 usage = usage_by_rule.get(key, {})
                 rows.append({
                     "id": key, "trigger": "event", "thread_key": None,
-                    "name": rule["prompt"] if rule else None,
+                    "name": (rule["prompt"] or (f"Skill: {rule['skill']}"
+                                                if rule.get("skill") else None))
+                    if rule else None,
                     "prompt": rule["prompt"] if rule else None,
                     "source": rule["source"] if rule else None,
                     "kind": rule["kind"] if rule else None,

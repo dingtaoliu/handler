@@ -22,6 +22,7 @@ from fnmatch import fnmatchcase
 from typing import Any
 
 from ..context import RunContext
+from ..event_rules import is_observation_key
 from ..types import Decision, Risk
 from .base import ToolSpec
 
@@ -55,6 +56,12 @@ INSIDE_ACTIONS = frozenset({
 # prompt shows where it came from. memory.rewrite / memory.delete can destroy
 # what other threads rely on, so they still ask (docs/rebuild/memory-kinds.md).
 UNTRUSTED_ALLOWED_ACTIONS = frozenset({"memory.save"})
+# A rule's run on mail a person already sent (`mail.sent`, event_rules.py) only
+# takes note: it never replies, drafts or notifies, nor acts outside the merchant.
+OBSERVATION_BLOCKED_ACTIONS = frozenset({
+    "mail.send", "mail.draft_reply", "mail.update_draft", "notify.send",
+    "gmail.send", "gmail.send_draft", "gmail.create_draft", "gmail.update_draft",
+})
 
 
 def thread_type_of(ctx: RunContext) -> str:
@@ -133,6 +140,10 @@ class GrantPolicy:
     ) -> tuple[Decision, str]:
         if why := self.excluded(spec):
             return Decision.DENY, why
+        if is_observation_key(ctx.thread_key) and (
+                spec.action in OBSERVATION_BLOCKED_ACTIONS or spec.risk == Risk.WRITE_EXTERNAL):
+            return Decision.DENY, ("this run observes mail a person already sent: it can't "
+                                   "reply, send, draft or notify")
         decision, reason = self._decide_with_floors(ctx, spec, args)
         if self._plan_limits is not None and self._plan_limits.current.strict_grants:
             return strict_floor(ctx, spec, args, decision, reason)

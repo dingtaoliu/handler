@@ -95,7 +95,7 @@ class ResolvedSkill:
     name: str
     version: str
     instructions: str
-    source: str  # "default" (manifest and catalog defaults) or "override"
+    source: str  # "default" (manifest and catalog defaults), "override" or "rule"
     integration: str = ""
 
     def record(self) -> dict[str, str]:
@@ -226,6 +226,34 @@ class SkillCatalog:
             out.append(ResolvedSkill(skill.name, skill.version, skill.instructions, source,
                                      self._owner[name]))
         return out
+
+
+    def resolve_named(self, value: dict, name: str, *, thread_type: str,
+                      available_tools: AbstractSet[str] | None,
+                      ) -> tuple[ResolvedSkill | None, str]:
+        """The skill an event rule names (event_rules.py), or None and why not.
+
+        The rule is the owner's explicit choice, so `default_enabled` doesn't
+        apply; the tenant's override still pins the version and can switch the
+        skill off (`enabled: false`) or narrow its thread types. The manifest's
+        thread types and required tools apply as in `resolve`.
+        """
+        if name not in self._versions:
+            return None, f"skill {name!r} is not in this workspace's catalog"
+        override = (value.get("overrides") or {}).get(name) or {}
+        skill = self.get(name, override.get("version")) or self.default(name)
+        if override.get("enabled") is False:
+            return None, f"skill {name!r} is turned off in the skills settings"
+        narrowed = override.get("thread_types")
+        if ((narrowed is not None and thread_type not in narrowed)
+                or (skill.thread_types and thread_type not in skill.thread_types)):
+            return None, f"skill {name!r} v{skill.version} does not apply to {thread_type} runs"
+        if skill.tools and (available_tools is None or not all(
+                _has_tool(req, available_tools) for req in skill.tools)):
+            return None, (f"skill {name!r} v{skill.version} needs tools this run doesn't "
+                          f"have ({', '.join(skill.tools)})")
+        return ResolvedSkill(skill.name, skill.version, skill.instructions, "rule",
+                             self._owner[name]), ""
 
 
 def _has_tool(requirement: str, available: AbstractSet[str]) -> bool:

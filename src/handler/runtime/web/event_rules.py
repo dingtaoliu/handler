@@ -1,11 +1,13 @@
 """Authenticated event rule management."""
+import json
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..auth import Principal
-from ..event_rules import SOURCES
+from ..event_rules import SCOPE_FIELDS, SOURCES
+from ..skills import NAME_PATTERN
 from ..types import new_id
 
 
@@ -14,8 +16,19 @@ class Input(BaseModel):
 
 
 class Action(Input):
-    type: Literal["session"]
-    prompt: str = Field(min_length=1, max_length=32000)
+    """`session`: run `prompt`. `skill`: run the catalog skill `skill` (skills.py),
+    with `prompt` as optional extra guidance."""
+    type: Literal["session", "skill"]
+    prompt: str = Field(default="", max_length=32000)
+    skill: str | None = Field(default=None, pattern=NAME_PATTERN)
+
+    @model_validator(mode="after")
+    def complete(self):
+        if self.type == "session" and (not self.prompt or self.skill):
+            raise ValueError("A session action needs a prompt and no skill")
+        if self.type == "skill" and not self.skill:
+            raise ValueError("A skill action needs a skill name")
+        return self
 
 
 class Toggle(Input):
@@ -26,17 +39,30 @@ class Rule(Toggle):
     source: str
     kind: str
     action: Action
+    # Payload equality filter, e.g. {"mailbox_id": "mb_1"} or {"schedule_id": "s1"}.
+    scope: dict[str, str] | None = None
 
     @model_validator(mode="after")
     def valid_selector(self):
         if self.source not in SOURCES.get(self.kind, ()):
             raise ValueError("Unsupported inbound source and kind")
+        extra = set(self.scope or {}) - SCOPE_FIELDS.get(self.kind, set())
+        if extra:
+            raise ValueError(f"Unsupported scope fields for {self.kind}: {sorted(extra)}")
         return self
+
+    def columns(self):
+        return (self.source, self.kind, int(self.enabled), self.action.prompt,
+                self.action.skill, json.dumps(self.scope) if self.scope else None)
 
 
 def public(row):
+    skill = row.get("skill")
+    scope = json.loads(row["scope"]) if row.get("scope") else None
+    action = (Action(type="skill", skill=skill, prompt=row["prompt"] or "") if skill
+              else Action(type="session", prompt=row["prompt"]))
     return dict(id=row["id"], source=row["source"], kind=row["kind"],
-                enabled=bool(row["enabled"]), action=Action(type="session", prompt=row["prompt"]))
+                enabled=bool(row["enabled"]), action=action, scope=scope)
 
 
 def event_rules_router(store, auth):
@@ -62,10 +88,9 @@ def event_rules_router(store, auth):
 
     @router.post("", status_code=201)
     async def create(body: Rule, uid: str = user):
-        return await one("INSERT INTO event_rules (id,owner_id,source,kind,enabled,prompt) "
-                         "VALUES (?,?,?,?,?,?) RETURNING *",
-                         (new_id("rule"), uid, body.source, body.kind,
-                          int(body.enabled), body.action.prompt))
+        return await one("INSERT INTO event_rules (id,owner_id,source,kind,enabled,prompt,"
+                         "skill,scope) VALUES (?,?,?,?,?,?,?,?) RETURNING *",
+                         (new_id("rule"), uid, *body.columns()))
 
     @router.get("/{rule_id}")
     async def read(rule_id: str, uid: str = user):
@@ -73,9 +98,9 @@ def event_rules_router(store, auth):
 
     @router.put("/{rule_id}")
     async def update(rule_id: str, body: Rule, uid: str = user):
-        return await one("UPDATE event_rules SET source=?,kind=?,enabled=?,prompt=? "
-                         "WHERE owner_id=? AND id=? RETURNING *",
-                         (body.source, body.kind, int(body.enabled), body.action.prompt, uid, rule_id))
+        return await one("UPDATE event_rules SET source=?,kind=?,enabled=?,prompt=?,skill=?,"
+                         "scope=? WHERE owner_id=? AND id=? RETURNING *",
+                         (*body.columns(), uid, rule_id))
 
     @router.patch("/{rule_id}")
     async def toggle(rule_id: str, body: Toggle, uid: str = user):
