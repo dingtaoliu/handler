@@ -18,6 +18,7 @@ from ..memory import MemoryTools
 from ..settings import (
     MODELS, HarnessNotAllowed, ModelName, ReasoningEffort, SettingsConflict, SettingsService,
 )
+from ..skills import SkillConfigError
 from ..types import ThreadType
 
 
@@ -49,6 +50,9 @@ def settings_router(service: SettingsService, auth: Authenticator,
             # Empty model/effort per harness: lets the form relabel "Default (...)"
             # when the harness select changes before saving.
             out["harness_defaults"] = await service.harness_fallbacks()
+        if section == "skills":
+            # What the overrides select from: this tenant's integrations' skills.
+            out["catalog"] = service.skill_catalog.describe()
         return out
 
     @router.get("/api/settings")
@@ -139,7 +143,7 @@ def settings_router(service: SettingsService, auth: Authenticator,
             raise HTTPException(409, str(exc))
         except ValidationError as exc:
             raise HTTPException(422, jsonable_encoder(exc.errors()))
-        except HarnessNotAllowed as exc:
+        except (HarnessNotAllowed, SkillConfigError) as exc:
             raise HTTPException(422, str(exc))
 
     @router.get("/api/settings/{section}/history")
@@ -156,7 +160,7 @@ def settings_router(service: SettingsService, auth: Authenticator,
             return jsonable_encoder(await service.rollback(section, body.version, principal.identity))
         except SettingsConflict as exc:
             raise HTTPException(409, str(exc))
-        except HarnessNotAllowed as exc:
+        except (HarnessNotAllowed, SkillConfigError) as exc:
             raise HTTPException(422, str(exc))
         except ValueError as exc:
             raise HTTPException(404, str(exc))

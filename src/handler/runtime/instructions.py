@@ -9,6 +9,7 @@ from .mail.instructions import DEFAULT_EMAIL_INSTRUCTIONS
 from .memory import SAVING_RULES, MemoryTools
 from .observability.prompt_tokens import PromptComponent, render_components
 from .settings import SettingsService
+from .skills import ResolvedSkill, skill_component_key, skill_prompt
 from .types import ThreadType
 
 
@@ -17,12 +18,13 @@ async def build_instructions(
     speaker: str | None, thread_type: ThreadType,
     crontal_identity: Any = None, thread_key: str | None = None, events: Any = None,
     available_tools: AbstractSet[str] | None = None, harness: str | None = None,
-    crontal_catalog: Any = None,
+    crontal_catalog: Any = None, skills: list[ResolvedSkill] | None = None,
 ) -> str:
     return render_components(await build_instruction_components(
         settings, memory_tools, speaker=speaker, thread_type=thread_type,
         crontal_identity=crontal_identity, thread_key=thread_key, events=events,
-        available_tools=available_tools, harness=harness, crontal_catalog=crontal_catalog))
+        available_tools=available_tools, harness=harness, crontal_catalog=crontal_catalog,
+        skills=skills))
 
 
 async def build_instruction_components(
@@ -30,7 +32,7 @@ async def build_instruction_components(
     speaker: str | None, thread_type: ThreadType,
     crontal_identity: Any = None, thread_key: str | None = None, events: Any = None,
     available_tools: AbstractSet[str] | None = None, harness: str | None = None,
-    crontal_catalog: Any = None,
+    crontal_catalog: Any = None, skills: list[ResolvedSkill] | None = None,
 ) -> list[PromptComponent]:
     """Stable rules precede changing memory; custom persona is kept verbatim.
 
@@ -38,6 +40,8 @@ async def build_instruction_components(
     None retains conditional hints for callers without a tool catalog.
     `crontal_catalog` (gateway/crontal_catalog.py) adds Crontal's API catalog as
     the last stable component when the crontal_api tools are available.
+    `skills` are the run's resolved catalog skills (resolve_skills); None resolves
+    them here from the settings and `available_tools`.
     """
     persona, _ = await settings.get("persona")
     sections = [PromptComponent("persona." + name, persona[name])
@@ -59,6 +63,12 @@ async def build_instruction_components(
     if guidance:
         # Fixed for a thread type and settings version: instruction text.
         sections.append(PromptComponent("thread_guidance", guidance))
+    if skills is None:
+        skills = await resolve_skills(settings, thread_type=thread_type,
+                                      available_tools=available_tools)
+    for skill in skills:
+        # Fixed per settings version and tool inventory, like the guidance above.
+        sections.append(PromptComponent(skill_component_key(skill), skill_prompt(skill)))
     sections.append(PromptComponent("ask_user_rules", ASK_USER_GUIDANCE))
 
     def has_tools(prefix: str) -> bool:
@@ -132,6 +142,26 @@ async def build_instruction_components(
     # sections (memory index, linked memory, speaker) follow; on a harness that
     # takes a context message they leave the instructions (context_components).
     return [c for c in sections if not c.dynamic] + [c for c in sections if c.dynamic]
+
+
+async def resolve_skills(settings: SettingsService, *, thread_type: Any,
+                         available_tools: AbstractSet[str] | None) -> list[ResolvedSkill]:
+    """The catalog skills a run of `thread_type` uses (skills.py, "Precedence")."""
+    skills, _ = await resolve_skills_versioned(settings, thread_type=thread_type,
+                                               available_tools=available_tools)
+    return skills
+
+
+async def resolve_skills_versioned(
+    settings: SettingsService, *, thread_type: Any, available_tools: AbstractSet[str] | None,
+) -> tuple[list[ResolvedSkill], int | None]:
+    """resolve_skills and the `skills` settings version it read (None: never saved)."""
+    catalog = getattr(settings, "skill_catalog", None)
+    if not catalog:
+        return [], None
+    value, version = await settings.get("skills")
+    return catalog.resolve(value, thread_type=str(thread_type),
+                           available_tools=available_tools), version
 
 
 # Harnesses that receive per-run sections as a user-role <handler_context>

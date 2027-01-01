@@ -19,7 +19,7 @@ Per tenant context (built on demand, tenancy/contexts.py):
 2. `configure(IntegrationConfig)` reads the tenant's own config and raises
    `ValueError` naming the missing variable when required config is absent;
 3. static hooks (`thread_types`, `settings_sections`, `settings_defaults`,
-   `prompt_fragments`, `ui_entries`) are collected and checked for duplicates;
+   `prompt_fragments`, `skills`, `ui_entries`) are collected and checked for duplicates;
 4. factories (`tool_sets`, `sinks`, `identity_provider`, `email_intake_observers`,
    `serves_routes`) receive the tenant's `IntegrationContext` and return objects that
    live as long as the context; they start nothing. Then `load(ctx)` is awaited for
@@ -188,6 +188,12 @@ class Integration:
         """Values for core settings sections before anything is saved there,
         e.g. {"memory": {"kinds": [...]}}. A saved version always wins."""
         return {}
+
+    def skills(self) -> list[Any]:
+        """Versioned skills (`skills.SkillManifest`, e.g. from `skills.load_manifest`)
+        a tenant can select through the `skills` settings section. Domain skill text
+        lives in the integration; the runtime ships none (docs/rebuild/skills.md)."""
+        return []
 
     def ui_entries(self) -> list[UIManifestEntry]:
         return []

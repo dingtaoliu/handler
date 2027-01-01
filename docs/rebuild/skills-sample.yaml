@@ -1,0 +1,49 @@
+# Sample skills manifest (docs/rebuild/skills.md).
+#
+# An integration ships a file like this and returns
+# `skills.load_manifest(path)` from `Integration.skills()`. Each entry is one version
+# of one skill; list every version a tenant may pin. The newest version is the
+# default. There is no field for grants, risk or trust: `tools` only lists what the
+# skill needs, and the skill is left out of runs that don't have those tools.
+skills:
+  - name: meeting-notes
+    version: "1.0"
+    title: Meeting notes
+    description: Turn pasted meeting notes into decisions and action items.
+    thread_types: [chat]
+    default_enabled: true
+    instructions: |
+      When the user pastes meeting notes, reply with three lists: Decisions,
+      Action items (owner and due date) and Open questions. Keep each item to one line.
+
+  - name: meeting-notes
+    version: "1.1"
+    title: Meeting notes
+    description: Turn pasted meeting notes into decisions and action items, with a summary.
+    thread_types: [chat, automation]
+    default_enabled: true
+    instructions: |
+      When you are given meeting notes, start with a two-sentence summary, then three
+      lists: Decisions, Action items (owner and due date) and Open questions. Keep
+      each item to one line. Mark any item without an owner as "owner: unassigned".
+
+  - name: weekly-digest
+    version: "1.0"
+    title: Weekly digest
+    description: Shape a scheduled job's report as a short digest.
+    thread_types: [automation]
+    default_enabled: false
+    instructions: |
+      Report as a digest: at most five bullets, most important first, each with the
+      source it came from. Say "nothing new" when there is nothing to report.
+
+  - name: send-follow-ups
+    version: "1.0"
+    title: Send follow-ups
+    description: Draft follow-up emails for open action items.
+    thread_types: [chat, automation]
+    default_enabled: true
+    tools: [gmail_*]
+    instructions: |
+      For each open action item with an external owner, draft (never send) a short
+      follow-up email with the gmail tools. Sending still needs a person's approval.

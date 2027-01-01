@@ -70,6 +70,7 @@ class LoadedIntegrations:
     settings_defaults: dict[str, tuple[str, dict]] = field(default_factory=dict)
     ui_entries: list[tuple[str, UIManifestEntry]] = field(default_factory=list)
     timer_kinds: dict[str, tuple[str, TimerKind]] = field(default_factory=dict)
+    skills: list[tuple[str, Any]] = field(default_factory=list)  # (integration, SkillManifest)
     configured: bool = True  # False when HANDLER_INTEGRATIONS is unset
 
     @property
@@ -116,6 +117,12 @@ class LoadedIntegrations:
                         f"{out.identity_provider[0]!r} and {name!r} both provide one")
                 out.identity_provider = (name, provider)
         return out
+
+    def skill_catalog(self) -> Any:
+        """The tenant's SkillCatalog (skills.py) from its integrations' skills."""
+        from ..skills import SkillCatalog
+
+        return SkillCatalog(self.skills)
 
     def manifest(self) -> dict[str, Any]:
         return {
@@ -260,7 +267,15 @@ class IntegrationRegistry:
                         f"from {owner!r}")
                 loaded.timer_kinds[kind.name] = (n, kind)
             loaded.prompt_fragments.extend((n, f) for f in integration.prompt_fragments())
+            try:
+                loaded.skills.extend((n, skill) for skill in integration.skills())
+            except ValueError as exc:
+                raise IntegrationError(f"{where}: integration {n!r} skills: {exc}") from exc
             loaded.ui_entries.extend((n, e) for e in integration.ui_entries())
+        try:
+            loaded.skill_catalog()  # duplicate skills or versions across integrations
+        except ValueError as exc:
+            raise IntegrationError(f"{where}: {exc}") from exc
         return loaded
 
 

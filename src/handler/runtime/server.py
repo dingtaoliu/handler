@@ -1009,6 +1009,7 @@ async def _build_tenant_context(args, env, *, host, base_path, instance_name, re
             Path(args.agent_md).expanduser() if args.agent_md else None,
         )
         settings.allowed_harnesses = allowed_harnesses
+        settings.skill_catalog = integrations.skill_catalog()
         check_harness(args.default_harness, allowed_harnesses,
                       f"{instance_name or 'main'}: HANDLER_DEFAULT_HARNESS")
         if args.default_harness:

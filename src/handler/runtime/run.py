@@ -35,7 +35,7 @@ from .harness.base import (
 )
 from .harness.codex import tool_input as codex_tool_input
 from .images import MAX_IMAGE_BYTES, MAX_IMAGES_PER_MESSAGE, downscale, sniff_file
-from .instructions import build_instruction_components, context_as_message
+from .instructions import build_instruction_components, context_as_message, resolve_skills_versioned
 from .mail.intake import render_email_event, resolve_act_as
 from .memory import MemoryTools
 from .observability.memory import RunPeak, process_memory
@@ -397,6 +397,10 @@ class RunPlan:
     context: str = ""
     auto_compact_tokens: int | None = None  # Codex only
     memory_nudge: bool = False  # this thread type gets the memory save reminder
+    # Catalog skills in the instructions ([{name, version, source, integration}])
+    # and the `skills` settings version they were resolved from (None: defaults).
+    skills: list[dict] = field(default_factory=list)
+    skills_settings_version: int | None = None
 
 
 class _RunRecorder(StepRecorder):
@@ -405,6 +409,13 @@ class _RunRecorder(StepRecorder):
         await self.store.add_step(self._next(
             event, StepKind.RETRY, "session_recovery", ended_at=event.at,
             data={"reason": reason[:500]},
+        ))
+
+    async def skills_used(self, skills: list[dict], settings_version: int | None) -> None:
+        event = RunEvent(RunEventKind.TURN_STARTED)
+        await self.store.add_step(self._next(
+            event, StepKind.SKILLS, "skills", ended_at=event.at,
+            data={"skills": skills, "settings_version": settings_version},
         ))
 
 
@@ -702,6 +713,10 @@ class RunExecutor:
                                 raw_sink=self.raw_sink,
                                 attribution=await self.store.get_run_attribution(run.id),
                                 harness=thread.harness)
+        if plan.skills:
+            await recorder.skills_used(plan.skills, plan.skills_settings_version)
+            logger.info("run skills", extra={"skills": plan.skills,
+                                             "settings_version": plan.skills_settings_version})
         transcript = await self._unsaved(
             thread.key, event_messages(thread.key, run.id, events, self.uploads))
         inputs = list(transcript)  # the turn's own messages, kept even if the run fails
@@ -1220,11 +1235,15 @@ class RunExecutor:
                     acting_as=await self._acting_as(thread))
                 available_tools = await self.config.available_tools_for(ctx)
             speaker = thread.owner_user_id if str(thread.type) == "chat" else None
+            # Skills come from the catalog and settings only; `events` never feed them.
+            skills, plan.skills_settings_version = await resolve_skills_versioned(
+                self.settings, thread_type=thread.type, available_tools=available_tools)
+            plan.skills = [skill.record() for skill in skills]
             components = await build_instruction_components(
                 self.settings, self.memory_tools, speaker=speaker, thread_type=thread.type,
                 crontal_identity=self.crontal_identity, crontal_catalog=self.crontal_catalog,
                 thread_key=thread.key, events=events,
-                available_tools=available_tools, harness=thread.harness)
+                available_tools=available_tools, harness=thread.harness, skills=skills)
             if context_as_message(thread.harness):
                 # Instructions identical for every thread of the type; per-run
                 # sections go in the context message (_context_to_send).

@@ -219,6 +219,7 @@ class StepKind(StrEnum):
     COMPACTION = "compaction"
     ERROR = "error"
     RETRY = "retry"
+    SKILLS = "skills"  # the catalog skills (and versions) a run's instructions used
 
 
 @dataclass

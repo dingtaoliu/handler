@@ -1,5 +1,15 @@
 # Handoff: handler rebuild
 
+## 2027-01-01 Versioned reusable skills (#18, not deployed)
+
+- Integrations ship skills (`Integration.skills()`, `skills.load_manifest`); a tenant
+  selects them in the new `skills` settings section (enable/disable, pin a version,
+  narrow thread types) through `/api/settings/skills`, with history and rollback.
+  Each run using skills records a `skills` step with the versions and settings
+  version. See [skills.md](skills.md) and [skills-sample.yaml](skills-sample.yaml).
+- No in-tree integration ships skills yet, so prompts are unchanged. Skills never
+  change grants; one whose `tools` the run lacks is left out. No schema change.
+
 ## 2027-01-01 Sent mail sync and direction-aware mailbox events (#16, not deployed)
 
 - Opt-in per mailbox: `sync_sent` (default false, so existing accounts behave as

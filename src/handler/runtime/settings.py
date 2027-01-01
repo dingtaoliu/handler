@@ -19,6 +19,7 @@ from .gateway.crontal_catalog import (
     spec_key,
 )
 from .mail.instructions import DEFAULT_EMAIL_INSTRUCTIONS
+from .skills import NAME_PATTERN, VERSION_PATTERN, SkillCatalog
 from .store.base import SettingsStore
 from .types import Decision, Risk, SettingsVersion
 
@@ -325,10 +326,43 @@ class EfficiencySettings(Section):
         return self
 
 
+class SkillOverride(Section):
+    """A tenant's choice for one catalog skill; empty fields keep the manifest's."""
+
+    enabled: bool | None = Field(None, title="Enabled",
+                                 description="Empty: the skill's own default.")
+    version: str | None = Field(None, pattern=VERSION_PATTERN, title="Version",
+                                description="Pin a version; empty: the newest in the catalog.")
+    thread_types: list[str] | None = Field(
+        None, title="Thread types",
+        description="Run the skill only on these thread types (a subset of those it "
+                    "lists). Empty: every type it lists.")
+
+
+class SkillsSettings(Section):
+    """Which catalog skills run and at which version (docs/rebuild/skills.md).
+
+    Only selection lives here: no grants, tools or trust. Tool permissions stay in
+    the grants section and the gateway.
+    """
+
+    overrides: dict[str, SkillOverride] = Field(
+        default_factory=dict, title="Overrides",
+        description="Per skill name. A skill not listed runs with its catalog defaults.")
+
+    @model_validator(mode="after")
+    def _names(self) -> "SkillsSettings":
+        bad = [name for name in self.overrides if not re.fullmatch(NAME_PATTERN, name)]
+        if bad:
+            raise ValueError(f"invalid skill names: {bad}")
+        return self
+
+
 MODELS = {
     "persona": PersonaSettings, "threads": ThreadsSettings,
     "grants": GrantsSettings, "limits": LimitsSettings,
     "email": EmailSettings, "memory": MemorySettings, "efficiency": EfficiencySettings,
+    "skills": SkillsSettings,
 }
 
 
@@ -374,6 +408,9 @@ class SettingsService:
         # Called with (section, stored version) after every save in this process,
         # e.g. the gateway takes new grants at once instead of polling for them.
         self.on_saved: list[Callable[[str, SettingsVersion], None]] = []
+        # Skills this tenant's integrations ship (skills.py); `skills` settings
+        # select among them and are validated against it on every save.
+        self.skill_catalog = SkillCatalog()
 
     async def fallback(self, harness: str) -> dict:
         """What an empty model/effort setting resolves to on `harness`.
@@ -413,6 +450,8 @@ class SettingsService:
         an empty field gives on that type's saved harness, independent of any
         override currently set (they label the "Default (...)" option).
         """
+        if section == "skills":
+            return self.skill_catalog.defaults_value()
         if section != "threads":
             return {}
         fallbacks = await self.harness_fallbacks()
@@ -493,6 +532,8 @@ class SettingsService:
         validated = MODELS[section].model_validate(value).model_dump(mode="json")
         if section == "threads":
             self.check_harnesses(validated)
+        if section == "skills":
+            self.skill_catalog.validate_settings(validated)
         stored = await self.store.put_settings(
             section, validated, updated_by=updated_by, expected_version=expected_version,
         )
