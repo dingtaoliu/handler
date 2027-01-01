@@ -69,7 +69,7 @@ def _recipients(*fields: str | None) -> list[str]:
 
 def _summary(row: dict[str, Any]) -> dict[str, Any]:
     out = {k: row.get(k) for k in ("id", "message_id", "conversation_id", "folder", "date",
-                                   "direction", "subject")}
+                                   "direction", "origin", "subject")}
     out["mailbox_id"] = row.get("account_id")
     out["from"] = (f"{row['from_name']} <{row['from_addr']}>" if row.get("from_name")
                    else row.get("from_addr"))

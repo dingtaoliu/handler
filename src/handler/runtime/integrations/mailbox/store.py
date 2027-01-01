@@ -21,7 +21,11 @@ from .config import Mailbox, mailbox_from_row
 POLL_KIND = "mailbox.poll"  # the host timer kind (one row per enabled mailbox)
 
 # Columns added to mail tables after they shipped: (table, column, declaration).
-ADDED_COLUMNS = [("mail_accounts", "error_notified_at", "TEXT")]
+ADDED_COLUMNS = [("mail_accounts", "error_notified_at", "TEXT"),
+                 ("mail_folders", "checked_at", "TEXT"),
+                 ("mail_folders", "last_error", "TEXT"),
+                 ("mail_folders", "last_error_at", "TEXT"),
+                 ("mail_messages", "origin", "TEXT")]
 PG_ADDED = "\n".join(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {declaration};"
                      for table, column, declaration in ADDED_COLUMNS)
 
@@ -47,6 +51,9 @@ CREATE TABLE IF NOT EXISTS mail_folders (
     backfill_since TEXT,
     wake_after TEXT,
     synced_at TEXT,
+    checked_at TEXT,
+    last_error TEXT,
+    last_error_at TEXT,
     PRIMARY KEY (account_id, folder)
 );
 CREATE TABLE IF NOT EXISTS mail_conversations (
@@ -80,6 +87,7 @@ CREATE TABLE IF NOT EXISTS mail_messages (
     refs TEXT,
     date TEXT,
     direction TEXT NOT NULL,
+    origin TEXT,
     body_text TEXT,
     body_truncated INTEGER NOT NULL DEFAULT 0,
     attachments TEXT,
@@ -140,7 +148,7 @@ CREATE TABLE IF NOT EXISTS mail_full_read_receipts (
 MESSAGE_COLUMNS = (
     "id", "account_id", "conversation_id", "folder", "uidvalidity", "uid", "message_id",
     "subject", "from_addr", "from_name", "to_addrs", "cc_addrs", "reply_to", "in_reply_to",
-    "refs", "date", "direction", "body_text", "body_truncated", "attachments", "size",
+    "refs", "date", "direction", "origin", "body_text", "body_truncated", "attachments", "size",
     "saved_dir", "woke", "created_at")
 JSON_COLUMNS = {"to_addrs", "cc_addrs", "reply_to", "in_reply_to", "refs", "attachments",
                 "participants", "fields"}
@@ -402,6 +410,21 @@ class MailStore:
             "UPDATE mail_folders SET last_uid = ?, synced_at = ? "
             "WHERE account_id = ? AND folder = ? AND last_uid < ?",
             (last_uid, _now(), mailbox_id, folder, last_uid))
+
+    async def folder_checked(self, mailbox_id: str, folder: str) -> None:
+        """One successful sync of the folder (whether or not it found mail)."""
+        await self._execute(
+            "UPDATE mail_folders SET checked_at = ? WHERE account_id = ? AND folder = ?",
+            (_now(), mailbox_id, folder))
+
+    async def folder_failed(self, mailbox_id: str, folder: str, error: str) -> None:
+        """A folder that could not be synced (the row is created if it never was)."""
+        now = _now()
+        await self._execute(
+            "INSERT INTO mail_folders (account_id, folder, last_error, last_error_at) "
+            "VALUES (?,?,?,?) ON CONFLICT (account_id, folder) DO UPDATE SET "
+            "last_error = excluded.last_error, last_error_at = excluded.last_error_at",
+            (mailbox_id, folder, error[:500], now))
 
     # ── conversations ──────────────────────────────────────────────────────
 

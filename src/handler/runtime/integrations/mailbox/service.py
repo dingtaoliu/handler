@@ -12,6 +12,20 @@ Sync (per mailbox, per folder; the server has no IDLE, so we poll):
   nothing that arrived during the renumbering is missed.
 - Each poll handles at most `MAX_MESSAGES_PER_POLL` messages, one at a time
   (bounded memory); the rest follow on the next poll.
+- Folders: the configured `folders` (default INBOX) plus the Sent folder, which is
+  detected (`\\Sent` flag, then common names) or chosen (`sent_folder_selected`).
+  Legacy accounts (`sync_sent` off) add it only when `folders` is just INBOX and
+  store it silently, as before. With `sync_sent` on it is always synced, its
+  failures are recorded on its own cursor (`mail_folders.last_error`) without
+  failing the inbox, and each *live* outgoing message (Sent folder or the
+  mailbox's own address) is one `mail.sent` observation. It is routed to the
+  conversation's thread only when that thread already exists (the agent has
+  seen the conversation), else stored unrouted. Backfill never emits anything.
+
+Direction and origin are stored on each message: direction "in"/"out"; origin
+"backfill" (history), "live", "resync" (arrived while the folder was renumbered)
+or "handler" (sent through `mail_send`; its later server copy is a duplicate, so
+Handler's own sends never produce an event and cannot loop).
 
 Threading: Message-ID / In-Reply-To / References through `mail_refs` (works
 in any arrival order), then a normalised subject among recent conversations
@@ -40,7 +54,7 @@ from ...run import thread_slug
 from ...settings import resolve_harness
 from ...types import Event, Lane, ThreadSpec, ThreadType, new_id, utcnow
 from .config import Mailbox, MailboxTest
-from .events import EVENT_TYPE, THREAD_TYPE
+from .events import EVENT_TYPE, SENT_EVENT_TYPE, THREAD_TYPE
 from .message import MailMessage, is_reply_subject, normalize_subject, parse_message_file
 from .store import MailStore
 from .transport import (
@@ -109,6 +123,7 @@ class PollResult:
     fetched: int = 0
     new: int = 0
     woke: int = 0
+    observed: int = 0  # live outgoing messages that produced a `mail.sent` event
     duplicates: int = 0
     skipped: int = 0  # messages that could not be read at all (logged, cursor advanced)
     folders: dict[str, dict] = field(default_factory=dict)
@@ -235,18 +250,58 @@ class MailboxService:
                 if mailbox.sent_folder is None or mailbox.drafts_folder is None:
                     await self._detect_folders(mailbox, session)
                 budget = MAX_MESSAGES_PER_POLL
-                folders = mailbox.folders
-                # Keep the default mailbox view complete while respecting an explicit
-                # list of folders. Sent messages are stored without waking the agent.
-                if folders == ["INBOX"] and mailbox.sent_folder not in (None, "", "INBOX"):
-                    folders = [*folders, mailbox.sent_folder]
-                for folder in folders:
-                    budget -= await self._sync_folder(mailbox, session, folder, result, budget)
+                for folder in self.sync_folders(mailbox):
+                    try:
+                        used = await self._sync_folder(mailbox, session, folder, result,
+                                                       budget)
+                    except MailAuthError:
+                        raise
+                    except MailError as exc:
+                        error = redact(str(exc), password)
+                        await self.mail.folder_failed(mailbox.id, folder, error)
+                        if not (mailbox.sync_sent and folder == mailbox.sent_folder):
+                            raise
+                        # The Sent cursor fails on its own; the inbox keeps syncing.
+                        logger.warning("mailbox folder sync failed", extra={
+                            "mailbox": mailbox.id, "folder": folder, "error": error})
+                        result.folders[folder] = {"error": error}
+                        continue
+                    await self.mail.folder_checked(mailbox.id, folder)
+                    budget -= used
                     if budget <= 0:
                         break
             finally:
                 await asyncio.to_thread(session.logout)
             return result
+
+    @staticmethod
+    def sync_folders(mailbox: Mailbox) -> list[str]:
+        """The folders one poll syncs, in order (inbound folders first, then Sent)."""
+        folders = list(mailbox.folders)
+        sent = mailbox.sent_folder
+        # Legacy accounts keep the default view complete (INBOX only -> + Sent);
+        # with `sync_sent` the Sent folder is always synced.
+        if sent and sent != "INBOX" and sent not in folders and (
+                mailbox.sync_sent or folders == ["INBOX"]):
+            folders.append(sent)
+        return folders
+
+    async def server_folders(self, mailbox: Mailbox) -> dict[str, Any]:
+        """The folders on the server, with the detected Sent and Drafts folders."""
+        password = await self.password(mailbox)
+        session = await asyncio.to_thread(
+            self.transport.open_imap, self.params(mailbox, password, "imap"))
+        try:
+            folders = await asyncio.to_thread(session.list_folders)
+        except MailError as exc:
+            raise MailError(redact(str(exc), password)) from None
+        finally:
+            await asyncio.to_thread(session.logout)
+        sent = special_folder(folders, "\\Sent", SENT_NAMES)
+        drafts = special_folder(folders, "\\Drafts", DRAFT_NAMES)
+        return {"folders": [{"name": f.name, "flags": list(f.flags), "sent": f.name == sent,
+                             "drafts": f.name == drafts} for f in folders[:500]],
+                "detected_sent_folder": sent, "detected_drafts_folder": drafts}
 
     async def _detect_folders(self, mailbox: Mailbox, session) -> None:
         try:
@@ -273,7 +328,7 @@ class MailboxService:
                 every = await asyncio.to_thread(session.uid_search, "ALL")
                 top = max(every, default=0)
             wake_after = None
-            if state is not None:
+            if state is not None and state.get("uidvalidity") is not None:
                 wake_after = state.get("synced_at")
                 logger.warning("mailbox folder renumbered (UIDVALIDITY changed)", extra={
                     "mailbox": mailbox.id, "folder": folder, "old": state["uidvalidity"],
@@ -309,8 +364,10 @@ class MailboxService:
         metas = await asyncio.to_thread(session.fetch_meta, batch) if batch else []
         for meta in metas:
             backfill = meta.uid <= backfill_top
-            wake = not backfill or bool(
+            resync = backfill and bool(
                 wake_after_dt and meta.internaldate and meta.internaldate > wake_after_dt)
+            wake = not backfill or resync
+            origin = "live" if not backfill else "resync" if resync else "backfill"
             too_big = meta.size > self.max_message_bytes
             raw = await asyncio.to_thread(
                 session.fetch_header if too_big else session.fetch_message, meta.uid)
@@ -320,7 +377,7 @@ class MailboxService:
                     outcome = await self.ingest(
                         mailbox, raw, folder=folder, uidvalidity=status.uidvalidity,
                         uid=meta.uid, internaldate=meta.internaldate, wake=wake,
-                        headers_only=too_big, size=meta.size)
+                        headers_only=too_big, size=meta.size, origin=origin)
                 except documents.ReadError as exc:
                     # Not even its headers could be read: skip it, never stall the folder.
                     logger.error("mail message could not be read; skipped", extra={
@@ -334,6 +391,7 @@ class MailboxService:
                 else:
                     result.new += 1
                     result.woke += outcome == "woke"
+                    result.observed += outcome == "observed"
             await self.mail.advance_folder(mailbox.id, folder, meta.uid)
             stats["processed"] += 1
         processed_all = len(batch) == len(candidates)
@@ -385,8 +443,13 @@ class MailboxService:
 
     async def ingest(self, mailbox: Mailbox, raw: bytes, *, folder: str, uidvalidity: int | None,
                      uid: int | None, internaldate: datetime | None = None, wake: bool,
-                     headers_only: bool = False, size: int | None = None) -> str:
-        """Store one message. Returns "duplicate", "stored" or "woke".
+                     headers_only: bool = False, size: int | None = None,
+                     origin: str | None = None) -> str:
+        """Store one message. Returns "duplicate", "stored", "woke" (an inbound
+        `mail.received`) or "observed" (a live outgoing `mail.sent`).
+
+        `wake` says the message is live (not history); `origin` is stored on the
+        row ("backfill", "live", "resync", "handler"; default from `wake`).
 
         A message the reader cannot parse whole (it ran out of memory or time) is
         stored from its headers instead, with a note in place of the body. If even
@@ -417,6 +480,7 @@ class MailboxService:
         outbound = (parsed.sender.address.lower() in own
                     or (mailbox.sent_folder and folder == mailbox.sent_folder))
         direction = "out" if outbound else "in"
+        origin = origin or ("live" if wake else "backfill")
         participants = parsed.participants()
         conversation_id, merged = await self._conversation(mailbox, parsed, participants)
         key = thread_key(mailbox.id, conversation_id)
@@ -430,6 +494,16 @@ class MailboxService:
             logger.warning("mailbox wake limit reached; stored without waking",
                            extra={"mailbox": mailbox.id, "limit": self.max_wakes_per_hour})
             should_wake = False
+        # A live message a person sent from another client: an observation only.
+        observe = (wake and direction == "out" and origin != "handler" and mailbox.sync_sent
+                   and mailbox.enabled and mailbox.wake_mode in ("triage", "full"))
+        route = False
+        if observe and await self.store.get_thread(key) is not None:
+            route = self._wake_allowed(mailbox)
+            if not route:
+                logger.warning("mailbox wake limit reached; sent mail observed without "
+                               "waking", extra={"mailbox": mailbox.id,
+                                                "limit": self.max_wakes_per_hour})
         attachments = [a.meta(i) for i, a in enumerate(parsed.attachments)]
         saved_dir = None
         if should_wake and self.workspace_sync is not None:
@@ -442,10 +516,10 @@ class MailboxService:
             "from_addr": parsed.sender.address, "from_name": parsed.sender.name,
             "to_addrs": _addr_list(parsed.to), "cc_addrs": _addr_list(parsed.cc),
             "reply_to": _addr_list(parsed.reply_to), "in_reply_to": parsed.in_reply_to,
-            "refs": parsed.references, "date": date, "direction": direction,
+            "refs": parsed.references, "date": date, "direction": direction, "origin": origin,
             "body_text": parsed.body_text, "body_truncated": parsed.body_truncated,
             "attachments": attachments, "size": size if size is not None else len(raw),
-            "saved_dir": saved_dir, "woke": should_wake,
+            "saved_dir": saved_dir, "woke": should_wake or route,
         }
         inserted = await self.mail.add_message(
             row, conversation={"subject": parsed.subject,
@@ -454,13 +528,14 @@ class MailboxService:
             refs=[parsed.message_id, *parsed.parent_ids])
         if not inserted:
             return "duplicate"
-        if not should_wake:
+        if not (should_wake or observe):
             return "stored"
         conversation = await self.mail.get_conversation(mailbox.id, conversation_id) or {}
         payload = {
             "mailbox_id": mailbox.id, "mailbox_email": mailbox.email,
             "mailbox_label": mailbox.label, "wake_mode": mailbox.wake_mode,
             "id": row_id, "message_id": parsed.message_id,
+            "direction": direction, "origin": origin,
             "conversation_id": conversation_id,
             "conversation_messages": conversation.get("message_count", 1),
             "subject": parsed.subject, "from": parsed.sender.as_dict(),
@@ -470,9 +545,12 @@ class MailboxService:
             or parsed.body_truncated,
             "headers_only": headers_only, "unreadable": unreadable,
             "attachments": attachments,
-            "workspace_dir": saved_dir, "notify_user_ids": mailbox.notify_targets,
+            "workspace_dir": saved_dir,
+            # Nobody is notified about mail they sent themselves.
+            "notify_user_ids": mailbox.notify_targets if direction == "in" else [],
         }
-        event = Event(type=EVENT_TYPE, source="mailbox", payload=payload,
+        event = Event(type=EVENT_TYPE if direction == "in" else SENT_EVENT_TYPE,
+                      source="mailbox", payload=payload,
                       idempotency_key=f"mail:{mailbox.id}:{parsed.message_id}",
                       thread_key=key, user_id=mailbox.owner_user_id)
         harness = "codex"
@@ -480,6 +558,13 @@ class MailboxService:
             harness = await resolve_harness(self.settings.harness_source(THREAD_TYPE))
         spec = ThreadSpec(key=key, type=ThreadType(THREAD_TYPE), lane=Lane.BACKGROUND,
                           owner_user_id=mailbox.owner_user_id, harness=harness)
+        if direction == "out":
+            # Stored on the conversation's thread key; routed (a run) only when the
+            # agent already has that thread.
+            await self.store.put(event, spec if route else None)
+            logger.info("mail sent observed", extra={"mailbox": mailbox.id,
+                                                     "thread_key": key, "routed": route})
+            return "observed"
         await self.store.put(event, spec)
         logger.info("mail received", extra={"mailbox": mailbox.id, "thread_key": key,
                                             "attachments": len(attachments)})
@@ -551,7 +636,7 @@ class MailboxService:
             result["sent_copy"] = await self._append(mailbox, password, mailbox.sent_folder,
                                                      data, "\\Seen")
         await self.ingest(mailbox, record, folder=mailbox.sent_folder or "(sent)",
-                          uidvalidity=None, uid=None, wake=False)
+                          uidvalidity=None, uid=None, wake=False, origin="handler")
         stored = await self.mail.find_message(mailbox.id, result["message_id"])
         if stored:
             result["id"] = stored["id"]

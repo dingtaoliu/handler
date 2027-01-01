@@ -1,5 +1,19 @@
 # Handoff: handler rebuild
 
+## 2027-01-01 Sent mail sync and direction-aware mailbox events (#16, not deployed)
+
+- Opt-in per mailbox: `sync_sent` (default false, so existing accounts behave as
+  before) and an explicit `sent_folder` choice (`sent_folder_selected`).
+  `GET /api/mailboxes/{id}/folders` lists the server's folders; `GET
+  /api/mailboxes/{id}` adds `directions` (in/out cursor health, last success,
+  last error). See [mailbox-integration.md](mailbox-integration.md#14a-sent-mail-opt-in-16).
+- Live outgoing mail from other clients is one `mail.sent` observation (routed only
+  when the conversation's thread exists; the turn forbids reply, send, draft and
+  notify). Backfill and Handler's own sends (`origin: "handler"`) never emit one.
+- Stored rows gain `origin`; `mail_folders` gains `checked_at`, `last_error`,
+  `last_error_at` (added on first use, no migration). `mail.sent` is metered like
+  `mail.received`.
+
 ## 2026-12-29 One-click download links for shared files (#11, not deployed)
 
 - Each shared file (`write_file` with visibility shared, `share_file`) gets a link

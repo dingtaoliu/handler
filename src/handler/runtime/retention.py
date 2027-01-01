@@ -29,7 +29,7 @@ logger = logging.getLogger("handler.runtime.retention")
 RETENTION_DAYS = 90
 INTERVAL = timedelta(days=1)
 # Inputs that are email: an over-limit record of one is never deleted.
-EMAIL_EVENT_TYPES = ("email.received", "mail.received")
+EMAIL_EVENT_TYPES = ("email.received", "mail.received", "mail.sent")
 
 
 def _ts(value: datetime) -> str:

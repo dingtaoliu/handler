@@ -4,7 +4,8 @@ Connects any number of password-authenticated mailboxes to one instance:
 - input: the host timer polls each enabled mailbox (timer kind `mailbox.poll`, one
   due row per mailbox) and ingests new mail into the instance's store and, per the
   mailbox's wake mode, wakes the agent on a `mail` thread
-  (`mail:<mailbox_id>:<conversation_id>`) with a `mail.received` event;
+  (`mail:<mailbox_id>:<conversation_id>`) with a `mail.received` event; with
+  `sync_sent` on, mail sent from other clients is a `mail.sent` observation;
 - tools: `mail_list_mailboxes`, `mail_search`, `mail_read`, `mail_read_thread`,
   `mail_get_attachment`, `mail_draft_reply`, `mail_send` (always approved);
 - HTTP: `/api/mailboxes` admin API (Crontal proxies it), registered once on the
@@ -34,7 +35,7 @@ from ..base import (
     TimerKind,
     UIManifestEntry,
 )
-from .events import EVENT_TYPE, GUIDANCE, THREAD_TYPE, render_mail_event
+from .events import EVENT_TYPES, GUIDANCE, THREAD_TYPE, render_mail_event
 
 
 def mail_thread_links(thread_key: str, events: list[Any]) -> list[str]:
@@ -97,7 +98,8 @@ class MailboxIntegration(Integration):
         from ...instructions import register_guidance, register_tool_hint
         from ...run import register_event_renderer
 
-        register_event_renderer(EVENT_TYPE, render_mail_event)
+        for event_type in EVENT_TYPES:
+            register_event_renderer(event_type, render_mail_event)
         register_guidance(THREAD_TYPE, GUIDANCE)
         for fragment in self.prompt_fragments():
             register_tool_hint(fragment.key, fragment.text)

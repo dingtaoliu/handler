@@ -233,6 +233,23 @@ async def test_api_never_returns_secrets_and_instances_are_isolated(tmp_path, mo
         detail = await client.get(f"/i/bss/api/mailboxes/{mailbox_id}", headers=headers("bss"))
         assert detail.json()["sync"][0]["folder"] == "INBOX"
         assert detail.json()["status"] == "active" and detail.json()["last_sync_at"]
+        assert detail.json()["directions"]["out"]["enabled"] is False  # opt-in
+
+        # Sent sync: list the server's folders, choose one, opt in.
+        folders = await client.get(f"/i/bss/api/mailboxes/{mailbox_id}/folders",
+                                   headers=headers("bss"))
+        assert folders.json()["detected_sent_folder"] == "Sent", folders.text
+        assert {"name": "Sent", "flags": ["\\Sent"], "sent": True, "drafts": False} in \
+            folders.json()["folders"]
+        chosen = await client.patch(f"/i/bss/api/mailboxes/{mailbox_id}", headers=headers("bss"),
+                                    json={"sync_sent": True, "sent_folder": "Sent"})
+        assert chosen.json()["sync_sent"] is True and chosen.json()["sent_folder_selected"]
+        out = (await client.get(f"/i/bss/api/mailboxes/{mailbox_id}",
+                                headers=headers("bss"))).json()["directions"]["out"]
+        assert out["enabled"] and out["folder"] == "Sent" and out["selected"]
+        cleared = await client.patch(f"/i/bss/api/mailboxes/{mailbox_id}",
+                                     headers=headers("bss"), json={"sent_folder": ""})
+        assert cleared.json()["sent_folder_selected"] is False
 
         deleted = await client.delete(f"/i/bss/api/mailboxes/{mailbox_id}",
                                       headers=headers("bss"))

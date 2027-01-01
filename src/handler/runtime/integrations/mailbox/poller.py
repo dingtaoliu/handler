@@ -128,7 +128,7 @@ class MailboxPoller:
         if result.fetched:
             logger.info("mailbox synced", extra={
                 "mailbox": mailbox.id, "fetched": result.fetched, "new": result.new,
-                "woke": result.woke, "skipped": result.skipped,
+                "woke": result.woke, "observed": result.observed, "skipped": result.skipped,
                 "seconds": round(self.clock() - started, 1)})
         return delay
 

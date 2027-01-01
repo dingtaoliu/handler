@@ -4,7 +4,9 @@
 - GET    /api/mailboxes/presets?email=     host/port presets for an address
 - POST   /api/mailboxes                    create (admin)
 - POST   /api/mailboxes/test               test unsaved settings (admin; password required)
-- GET    /api/mailboxes/{id}               one mailbox with folder sync state
+- GET    /api/mailboxes/{id}               one mailbox with folder sync state and
+                                           per-direction cursor health
+- GET    /api/mailboxes/{id}/folders       the server's folders, detected Sent (admin)
 - PATCH  /api/mailboxes/{id}               update; `password` replaces the stored one (admin)
 - POST   /api/mailboxes/{id}/test          test the stored settings (admin)
 - POST   /api/mailboxes/{id}/sync          poll now (admin)
@@ -65,6 +67,59 @@ def preset_for(email: str) -> dict[str, Any] | None:
     return {**PRESET_DEFAULTS, **preset, "domain": domain}
 
 
+def folder_health(state: dict[str, Any] | None) -> str:
+    """"ok", "backfilling", "error" or "never_synced" for one folder cursor."""
+    if state is None:
+        return "never_synced"
+    checked, failed = state.get("checked_at"), state.get("last_error_at")
+    if failed and (not checked or failed > checked):
+        return "error"
+    if state.get("uidvalidity") is None:
+        return "never_synced"
+    if int(state.get("last_uid") or 0) < int(state.get("backfill_until_uid") or 0):
+        return "backfilling"
+    return "ok"
+
+
+_HEALTH_ORDER = ("error", "never_synced", "backfilling", "ok")
+
+
+def cursor(folder: str, state: dict[str, Any] | None) -> dict[str, Any]:
+    state = state or {}
+    return {"folder": folder, "health": folder_health(state or None),
+            "uidvalidity": state.get("uidvalidity"), "last_uid": state.get("last_uid"),
+            "backfill_until_uid": state.get("backfill_until_uid"),
+            "last_success_at": state.get("checked_at") or state.get("synced_at"),
+            "last_error": state.get("last_error"), "last_error_at": state.get("last_error_at")}
+
+
+def directions(mailbox: Mailbox, states: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Cursor health per direction: "in" (the inbound folders) and "out" (Sent)."""
+    from .service import MailboxService
+
+    synced = MailboxService.sync_folders(mailbox)
+    sent = mailbox.sent_folder or None
+    inbound = [cursor(f, states.get(f)) for f in synced if f != sent]
+    out: dict[str, Any] = {"enabled": mailbox.sync_sent, "folder": sent,
+                           "selected": mailbox.sent_folder_selected,
+                           "synced": sent in synced}
+    if sent in synced:
+        out.update(cursor(sent, states.get(sent)))
+    else:
+        out["health"] = ("off" if not mailbox.sync_sent
+                         else "never_synced" if mailbox.sent_folder is None else "no_folder")
+        out["last_success_at"] = None
+
+    def worst(items: list[dict]) -> str:
+        return min((i["health"] for i in items), key=_HEALTH_ORDER.index, default="never_synced")
+
+    successes = [i["last_success_at"] for i in inbound]
+    return {"in": {"health": worst(inbound), "folders": inbound,
+                   # Every inbound folder has synced at least this recently.
+                   "last_success_at": min(successes) if successes and all(successes) else None},
+            "out": out}
+
+
 def mailboxes_router(service, mail_store, poller, auth: Authenticator,
                     gmail_archive=None) -> APIRouter:
     router = APIRouter()
@@ -73,9 +128,12 @@ def mailboxes_router(service, mail_store, poller, auth: Authenticator,
         data = mailbox.public()
         data["thread_key_prefix"] = f"mail:{mailbox.id}:"
         if detail:
-            data["sync"] = [{k: f.get(k) for k in ("folder", "uidvalidity", "last_uid",
-                                                    "backfill_until_uid", "synced_at")}
-                            for f in await mail_store.list_folders(mailbox.id)]
+            states = {f["folder"]: f for f in await mail_store.list_folders(mailbox.id)}
+            data["sync"] = [{**{k: f.get(k) for k in (
+                "folder", "uidvalidity", "last_uid", "backfill_until_uid", "synced_at",
+                "checked_at", "last_error", "last_error_at")}, "health": folder_health(f)}
+                for f in states.values()]
+            data["directions"] = directions(mailbox, states)
             data["messages"] = await mail_store.counts(mailbox.id)
         return data
 
@@ -189,6 +247,7 @@ def mailboxes_router(service, mail_store, poller, auth: Authenticator,
             message = {key: row[key] for key in (
                 "id", "subject", "from_addr", "from_name", "to_addrs", "cc_addrs",
                 "date", "direction", "body_text", "body_truncated")}
+            message["origin"] = row.get("origin")
             message["mailbox_id"] = row["account_id"]
             message["body_text"], message["quoted_text"] = split_quoted_text(
                 row.get("body_text") or "")
@@ -313,7 +372,10 @@ def mailboxes_router(service, mail_store, poller, auth: Authenticator,
         values["username"] = values.get("username") or values["email"]
         values["label"] = values.get("label") or values["email"]
         values["owner_user_id"] = values.get("owner_user_id") or principal.user_id
+        sent_folder = values.pop("sent_folder", None)
         mailbox = Mailbox(**values, created_by=principal.identity)
+        if sent_folder:
+            mailbox.sent_folder, mailbox.sent_folder_selected = sent_folder, True
         if not mailbox.enabled:
             mailbox.status = "disabled"
         await service.set_password(mailbox, body.password)
@@ -340,10 +402,19 @@ def mailboxes_router(service, mail_store, poller, auth: Authenticator,
                    if v is not None or k in ("owner_user_id",)}
         connection_changed = any(k.startswith(("imap_", "smtp_")) or k in (
             "username", "allow_self_signed") for k in changes) or body.password is not None
+        sent_folder = changes.pop("sent_folder", None)
         for key, value in changes.items():
             setattr(mailbox, key, value)
         if "imap_host" in changes or "username" in changes:
-            mailbox.sent_folder = mailbox.drafts_folder = None  # detect again
+            mailbox.drafts_folder = None  # detect again
+            if not mailbox.sent_folder_selected:
+                mailbox.sent_folder = None
+        if sent_folder == "":  # forget the chosen folder; detect it again
+            mailbox.sent_folder, mailbox.sent_folder_selected = None, False
+            changes["sent_folder"] = ""
+        elif sent_folder:
+            mailbox.sent_folder, mailbox.sent_folder_selected = sent_folder, True
+            changes["sent_folder"] = sent_folder
         if body.password is not None:
             await service.set_password(mailbox, body.password)
         if "enabled" in changes:
@@ -358,6 +429,17 @@ def mailboxes_router(service, mail_store, poller, auth: Authenticator,
         if poller is not None and mailbox.enabled:
             await poller.poll_soon(mailbox.id)
         return await public(mailbox)
+
+    @router.get("/api/mailboxes/{mailbox_id}/folders")
+    async def server_folders(mailbox_id: str, _p: Principal = Depends(auth.require_admin)):
+        mailbox = await get(mailbox_id)
+        try:
+            found = await service.server_folders(mailbox)
+        except MailError as exc:
+            raise HTTPException(502, f"could not list folders: {exc}") from None
+        return {**found, "sent_folder": mailbox.sent_folder,
+                "sent_folder_selected": mailbox.sent_folder_selected,
+                "sync_sent": mailbox.sync_sent}
 
     @router.post("/api/mailboxes/{mailbox_id}/test")
     async def test_saved(mailbox_id: str, _p: Principal = Depends(auth.require_admin)):

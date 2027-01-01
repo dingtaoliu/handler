@@ -214,3 +214,95 @@ async def test_message_unreadable_even_headers_only_is_skipped(env, monkeypatch)
     mailbox = await _poll_three_with_bad_middle(env, monkeypatch, headers_too=True)
     subjects = {r["subject"] for r in await env.mail_store.search([mailbox.id])}
     assert subjects == {"first", "third"}
+
+
+async def test_sent_sync_observes_each_outgoing_message_once_without_loops(env):
+    """Incoming mail, a reply sent from another client, a locally sent copy and a
+    restart: one live observation per message and nothing sent back."""
+    from handler.runtime.integrations.mailbox.api import directions
+    from handler.runtime.integrations.mailbox.events import render_mail_event
+    from handler.runtime.integrations.mailbox.service import MailboxService
+
+    env.server.deliver(make_mail(subject="old reply", sender="sales@example.cn",
+                                 to="buyer@client.cn", message_id="<hist@example.cn>"),
+                       folder="Sent")
+    mailbox = await env.add_mailbox(sync_sent=True)
+    first = await env.service.poll(mailbox)
+    assert first.new == 1 and first.observed == 0 and await env.events() == []
+    history = await env.mail_store.find_message(mailbox.id, "hist@example.cn")
+    assert (history["direction"], history["origin"]) == ("out", "backfill")
+
+    # 1. An incoming message wakes the agent (its thread now exists).
+    env.server.deliver(make_mail(subject="304 pipe quote", message_id="<q1@client.cn>"))
+    assert (await env.service.poll(mailbox)).woke == 1
+
+    # 2. An employee replies from their own mail client: one `mail.sent` observation.
+    env.server.deliver(make_mail(subject="Re: 304 pipe quote", sender="Sales <sales@example.cn>",
+                                 to="buyer@client.cn", message_id="<r1@example.cn>",
+                                 in_reply_to="<q1@client.cn>", references="<q1@client.cn>"),
+                       folder="Sent")
+    result = await env.service.poll(mailbox)
+    assert (result.new, result.woke, result.observed) == (1, 0, 1)
+
+    # 3. Handler sends; its copy appended to Sent is a duplicate, not an observation.
+    message = env.service.build(mailbox, to="buyer@client.cn", subject="Re: 304 pipe quote",
+                                body="Price attached.", in_reply_to="<q1@client.cn>")
+    sent = await env.service.send(mailbox, message, ["buyer@client.cn"])
+    assert sent["sent_copy"] == "saved to Sent"
+    local = await env.service.poll(mailbox)
+    assert (local.new, local.observed, local.duplicates) == (0, 0, 1)
+
+    # 4. Restart: a fresh service over the same stores re-reads nothing.
+    restarted = MailboxService(store=env.store, mail_store=env.mail_store,
+                               secrets=env.secrets, transport=env.transport,
+                               workspace_sync=env.service.workspace_sync)
+    again = await restarted.poll(await env.mail_store.get_mailbox(mailbox.id))
+    assert again.fetched == 0
+
+    events = await env.events()
+    assert [e["type"] for e in events] == ["mail.received", "mail.sent"]
+    received, observed = (json.loads(e["payload"]) for e in events)
+    assert events[0]["thread_key"] == events[1]["thread_key"]
+    assert events[1]["status"] == "routed"
+    assert (received["direction"], received["origin"]) == ("in", "live")
+    assert (observed["direction"], observed["origin"]) == ("out", "live")
+    assert observed["notify_user_ids"] == []
+    text = render_mail_event(observed)
+    assert text.startswith('<event type="mail.sent"') and "Do not reply" in text
+    assert "Notify:" not in text
+    assert len(env.server.sent) == 1  # only Handler's own send went out
+    rows = {r["message_id"]: r for r in await env.mail_store.search([mailbox.id], limit=50)}
+    assert rows["r1@example.cn"]["direction"] == "out"
+    assert rows[sent["message_id"]]["origin"] == "handler"
+
+    fresh = await env.mail_store.get_mailbox(mailbox.id)
+    states = {f["folder"]: f for f in await env.mail_store.list_folders(mailbox.id)}
+    health = directions(fresh, states)
+    assert health["in"]["health"] == "ok" and health["in"]["last_success_at"]
+    assert health["out"]["folder"] == "Sent" and health["out"]["health"] == "ok"
+    assert health["out"]["enabled"] and health["out"]["last_success_at"]
+
+
+async def test_sent_observation_without_thread_is_stored_unrouted(env):
+    mailbox = await env.add_mailbox(sync_sent=True)
+    await env.service.poll(mailbox)
+    env.server.deliver(make_mail(subject="New offer", sender="sales@example.cn",
+                                 to="lead@other.cn"), folder="Sent")
+    assert (await env.service.poll(mailbox)).observed == 1
+    (event,) = await env.events()
+    assert event["type"] == "mail.sent" and event["status"] == "ignored"
+    assert await env.store.get_thread(event["thread_key"]) is None
+
+
+async def test_chosen_sent_folder_failure_keeps_inbox_syncing(env):
+    from handler.runtime.integrations.mailbox.api import directions
+
+    mailbox = await env.add_mailbox(sync_sent=True, sent_folder="Gone",
+                                    sent_folder_selected=True)
+    env.server.deliver(make_mail(subject="still arrives"))
+    result = await env.service.poll(mailbox)
+    assert "error" in result.folders["Gone"]
+    assert await env.mail_store.search([mailbox.id], subject="still arrives")
+    states = {f["folder"]: f for f in await env.mail_store.list_folders(mailbox.id)}
+    health = directions(mailbox, states)
+    assert health["out"]["health"] == "error" and health["in"]["health"] == "ok"

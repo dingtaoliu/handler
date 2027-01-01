@@ -42,7 +42,9 @@ class Mailbox:
     save_sent_copy: bool = True
     owner_user_id: str | None = None  # runs act as this Handler user
     notify_user_ids: list[str] = field(default_factory=list)
-    sent_folder: str | None = None  # detected at test/first sync
+    sent_folder: str | None = None  # detected at first sync, or chosen (sent_folder_selected)
+    sent_folder_selected: bool = False  # sent_folder was chosen through the API, not detected
+    sync_sent: bool = False  # opt-in: sync the Sent folder and emit `mail.sent` observations
     drafts_folder: str | None = None
     created_by: str | None = None
     id: str = field(default_factory=lambda: new_id("mbx"))
@@ -133,6 +135,14 @@ class _Fields(BaseModel):
     def _folders(cls, value):
         return None if value is None else _check_folders(value)
 
+    @field_validator("sent_folder", check_fields=False)
+    @classmethod
+    def _sent_folder(cls, value):
+        # "" means "detect it again"; anything else is one folder name.
+        if value is None or not value.strip():
+            return None if value is None else ""
+        return _check_folders([value])[0]
+
     @field_validator("password", check_fields=False)
     @classmethod
     def _password(cls, value):
@@ -160,6 +170,8 @@ class MailboxCreate(_Fields):
     wake_mode: WakeMode = "triage"
     enabled: bool = True
     save_sent_copy: bool = True
+    sync_sent: bool = False
+    sent_folder: str | None = None
     owner_user_id: str | None = Field(None, max_length=100)
     notify_user_ids: list[str] = Field(default_factory=list, max_length=20)
 
@@ -184,6 +196,8 @@ class MailboxUpdate(_Fields):
     wake_mode: WakeMode | None = None
     enabled: bool | None = None
     save_sent_copy: bool | None = None
+    sync_sent: bool | None = None
+    sent_folder: str | None = None  # "" clears a chosen folder (detect again)
     owner_user_id: str | None = Field(None, max_length=100)
     notify_user_ids: list[str] | None = Field(None, max_length=20)
 

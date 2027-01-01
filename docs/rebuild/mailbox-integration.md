@@ -89,11 +89,23 @@ The **wake mode** is set per mailbox:
 | `triage` (default) | Each new inbound message is one `mail.received` event on its thread. The agent decides whether to notify the mailbox's users, summarise or draft a reply. It is told **not** to call `mail_send`. |
 | `full` | Same as triage, but the agent may also request sends. Each send still waits for a human's approval. |
 
-The agent is never woken for:
+The agent is never woken by `mail.received` for:
 - backfill;
 - mail sent from the mailbox's own address;
-- anything in the detected Sent folder;
+- anything in the Sent folder;
 - messages sent through `mail_send` (they are recorded outbound right away, so the later copy is a duplicate).
+
+### 1.4a Sent mail (opt-in, #16)
+
+People reply from Outlook, their phone or webmail as well as through Handler. With `sync_sent: true` the mailbox also follows what they send:
+
+- **Folders.** The Sent folder is detected (the `\Sent` flag, then common names such as `Sent Items` or `已发送`) or chosen with `sent_folder` (`sent_folder_selected: true`; a chosen folder survives host changes). `GET /api/mailboxes/{id}/folders` lists the server's folders to choose from. `sent_folder: ""` forgets the choice and detects again.
+- **Cursors.** Each folder has its own cursor (UIDVALIDITY, last UID, backfill top, last success, last error). A UIDVALIDITY change restarts that folder's backfill; known messages are only re-pointed. A failing Sent folder records its error on its own cursor and the inbox keeps syncing.
+- **History vs live.** Everything already in a folder when its cursor starts is backfill: stored with `origin: "backfill"`, never an event. Turning `sync_sent` on for an account whose Sent folder was never synced starts a new cursor, so its history stays history.
+- **Events.** Each *live* outgoing message (in Sent, or from the mailbox's own address in any synced folder) is one `mail.sent` event, idempotency key `mail:<mailbox>:<Message-ID>`, so a message seen in two folders is observed once. It goes on the conversation's thread key. It starts a run only when that thread already exists (the agent has seen the conversation), subject to the wake limit; otherwise it is stored unrouted (`status: ignored`). `wake_mode: off` emits nothing.
+- **No loops.** The `mail.sent` turn tells the agent to take note only: no reply, no `mail_send` or `mail_draft_reply` because of it, no notify (`notify_user_ids` is empty). Handler's own sends are stored at send time with `origin: "handler"`; the copy appended to Sent is then a duplicate and produces nothing. Every `mail_send` still waits for a human's approval.
+- **Stored fields.** Every message keeps `direction` (`in`/`out`) and `origin` (`backfill`, `live`, `resync` for mail that arrived while the folder was renumbered, `handler`). Event payloads carry both.
+- **Existing accounts.** `sync_sent` defaults to false, and then nothing changes: an INBOX-only mailbox still stores its detected Sent folder silently, with no events.
 
 There is also a flood guard, `HANDLER_MAIL_MAX_WAKES_PER_HOUR` (default 30 per mailbox). Mail over the limit is stored without waking. Runs go through the normal dispatcher, so `HANDLER_MAX_CONCURRENT` and the background-lane capacity apply. Several emails in one conversation that arrive before the run starts are handled in that one run.
 
@@ -159,6 +171,8 @@ Per-mailbox settings, through the API or Crontal:
 | `wake_mode` | `off` \| `triage` (default) \| `full` |
 | `enabled` | true |
 | `save_sent_copy` | true |
+| `sync_sent` | false (see 1.4a) |
+| `sent_folder` | detected; set a name to choose it, `""` to detect again |
 | `owner_user_id` | the creator |
 | `notify_user_ids` | the owner |
 
@@ -207,6 +221,7 @@ These routes are on the instance. Crontal proxies them as `/api/v1/handler/conne
 | `POST /api/mailboxes/test` | admin | Test unsaved settings; password required |
 | `GET /api/mailboxes/{id}` | any user | One mailbox, with folder sync state and counts |
 | `PATCH /api/mailboxes/{id}` | admin | Update. Omitted fields are kept; `password` replaces the stored one; `enabled:false` disables |
+| `GET /api/mailboxes/{id}/folders` | admin | Log in and list the server's folders, with the detected Sent and Drafts folders |
 | `POST /api/mailboxes/{id}/test` | admin | IMAP login + LIST + EXAMINE INBOX; SMTP EHLO + STARTTLS + AUTH; nothing is sent |
 | `POST /api/mailboxes/{id}/sync` | admin | Poll now |
 | `DELETE /api/mailboxes/{id}` | admin | Delete the mailbox, its password and the ingested mail. Threads and runs stay |
@@ -217,6 +232,40 @@ A test returns this shape:
 {ok, imap: {ok, error?, folders, sent_folder, drafts_folder, inbox_messages, idle, capabilities},
      smtp: {ok, error?, auth}}
 ```
+
+`GET /api/mailboxes/{id}/folders` (502 when the server cannot be reached):
+
+```json
+{"folders": [{"name": "INBOX", "flags": [], "sent": false, "drafts": false},
+             {"name": "Sent Items", "flags": ["\\Sent"], "sent": true, "drafts": false},
+             {"name": "草稿箱", "flags": ["\\Drafts"], "sent": false, "drafts": true}],
+ "detected_sent_folder": "Sent Items", "detected_drafts_folder": "草稿箱",
+ "sent_folder": "Sent Items", "sent_folder_selected": false, "sync_sent": false}
+```
+
+Opt in, optionally with a chosen folder: `PATCH /api/mailboxes/{id}` with `{"sync_sent": true, "sent_folder": "Sent Items"}`. The mailbox in the response has `sync_sent`, `sent_folder` and `sent_folder_selected`.
+
+`GET /api/mailboxes/{id}` adds `sync` (one row per folder cursor) and `directions`. `health` is `ok`, `backfilling`, `error` (the last attempt failed after the last success) or `never_synced`; for `out` also `off` (`sync_sent` false and no Sent folder synced) or `no_folder` (none found). `in.last_success_at` is the oldest of its folders' last successes.
+
+```json
+{"id": "mbx_…", "sync_sent": true, "sent_folder": "Sent Items", "sent_folder_selected": false,
+ "sync": [{"folder": "INBOX", "uidvalidity": 1000, "last_uid": 412, "backfill_until_uid": 380,
+           "synced_at": "2027-01-01T09:58:02+00:00", "checked_at": "2027-01-01T10:02:03+00:00",
+           "last_error": null, "last_error_at": null, "health": "ok"}, …],
+ "directions": {
+   "in": {"health": "ok", "last_success_at": "2027-01-01T10:02:03+00:00",
+          "folders": [{"folder": "INBOX", "health": "ok", "uidvalidity": 1000, "last_uid": 412,
+                       "backfill_until_uid": 380, "last_success_at": "2027-01-01T10:02:03+00:00",
+                       "last_error": null, "last_error_at": null}]},
+   "out": {"enabled": true, "folder": "Sent Items", "selected": false, "synced": true,
+           "health": "error", "uidvalidity": 7, "last_uid": 95, "backfill_until_uid": 90,
+           "last_success_at": "2027-01-01T09:40:00+00:00",
+           "last_error": "IMAP SELECT Sent Items failed: …",
+           "last_error_at": "2027-01-01T10:02:03+00:00"}},
+ "messages": {"in": 120, "out": 45}}
+```
+
+A `mail.sent` event payload has the same fields as `mail.received` plus `"direction": "out"`, `"origin": "live"` and `"notify_user_ids": []`; `mail.received` carries `"direction": "in"` and `"origin": "live"` or `"resync"`.
 
 Errors are specific: certificate not verified (with the self-signed hint), TLS version mismatch (with the port and security hint), host not found, timeout, connection refused, and login failed (with the authorization-code hint).
 
@@ -251,6 +300,7 @@ Errors are specific: certificate not verified (with the self-signed hint), TLS v
   - backfill without wake, and bounded polls;
   - threading by headers, by subject and participant, and out of order;
   - outbound and `off` never waking, and the wake rate limit;
+  - sent sync (`test_sync.py`): an incoming message, a reply sent from another client, a locally sent copy and a restart give one observation per message and no outgoing send; unrouted observations; a failing chosen Sent folder leaves the inbox syncing;
   - GBK, GB18030 and RFC 2047/2231 decoding, raw 8-bit headers, and Unicode attachment names;
   - send requires approval, glob `allow` can't skip it, and changed content is refused;
   - drafts appended to the server;

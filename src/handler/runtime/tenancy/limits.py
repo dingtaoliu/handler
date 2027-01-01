@@ -34,6 +34,7 @@ HOLD, REFUSE, SKIP = "held", "refused", "skipped"
 DROP = "over_limit"  # stored as a record only: never routed, at reset or after an upgrade
 AT_LIMIT = ("hold", "drop")  # what a plan does with inputs that would be held
 METERED = {"chat.message": REFUSE, "email.received": HOLD, "mail.received": HOLD,
+           "mail.sent": HOLD,
            "crontal.notification": HOLD, "automation.fired": SKIP}
 
 
