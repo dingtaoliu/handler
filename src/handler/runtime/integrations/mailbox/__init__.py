@@ -120,6 +120,11 @@ class MailboxIntegration(Integration):
             "mailbox copies; inspect existing drafts before editing with mail_update_draft. "
             "Server draft reads include untracked copies; do not claim they are editable or deleted."))]
 
+    def skills(self):
+        from .replay import SKILL
+
+        return [SKILL]
+
     def ui_entries(self) -> list[UIManifestEntry]:
         return [UIManifestEntry("connection", "mailboxes", "Mailboxes (IMAP/SMTP)",
                                 path="/api/mailboxes"),

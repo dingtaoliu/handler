@@ -454,3 +454,82 @@ async def test_live_and_scheduled_inputs_run_one_shared_skill(env, tmp_path):
     (failed,) = await store.list_runs(broken_key)
     assert failed.status == RunStatus.FAILED and "retired-skill" in failed.error
     assert len(by_key.get(broken_key, [])) == 0
+
+
+async def test_bounded_replay(tmp_path, monkeypatch, fake):
+    from handler.runtime.integrations.mailbox import replay
+
+    env = {**config(tmp_path), "HANDLER_INTEGRATIONS": "mailbox",
+           "HANDLER_I_BSS__INTEGRATIONS": "mailbox"}
+    async with serving(env, monkeypatch) as (client, host, _):
+        admin = headers("main")
+        created = await client.post("/api/mailboxes", headers=admin, json=MAILBOX)
+        account = created.json()["id"]
+        integration_ = integration(instance_app(host, "main"))
+        await integration_.poller.wait_idle()
+        mail = integration_.mail_store
+        mailbox = await mail.get_mailbox(account)
+        for day in (1, 2, 3):
+            raw = make_mail(message_id=f"<day{day}@example.com>",
+                            date=datetime(2026, 11, day, tzinfo=timezone.utc))
+            await integration_.service.ingest(mailbox, raw, folder="INBOX", uidvalidity=1,
+                                              uid=day, wake=False)
+        await mail._execute("DELETE FROM mail_refs WHERE account_id=?", (account,))
+        root = f"/api/mailboxes/{account}/replays"
+        bounds = {"since": "2026-11-01", "until": "2026-11-03"}
+        assert (await client.post(root, headers=headers("invalid"), json=bounds)).status_code == 401
+
+        async def start(mode):
+            response = await client.post(root, headers=admin, json=dict(bounds, mode=mode))
+            assert response.status_code == 201, response.text
+            assert response.json()["total"] == 2
+            return root + "/" + response.json()["id"]
+
+        preview = await start("preview")
+        assert (await client.get("/i/bss" + preview, headers=headers("bss"))).status_code == 404
+        page = await client.post(preview + "/resume?limit=1", headers=admin)
+        assert page.json()["results"][0]["outcome"] == "would_restore"
+        assert not await mail.conversation_for_refs(account, ["day1@example.com"])
+        await client.post(preview + "/cancel", headers=admin)
+        stopped = (await client.post(preview + "/resume", headers=admin)).json()
+        assert stopped["status"] == "cancelled" and stopped["cursor"] == 1
+
+        job = await start("apply")
+        dispatch = replay._dispatch
+
+        async def disconnect(*args):
+            await dispatch(*args)
+            raise ConnectionError("lost response")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(replay, "_dispatch", disconnect)
+            with pytest.raises(ConnectionError):
+                await client.post(job + "/resume", headers=admin)
+        first = (await client.get(job, headers=admin)).json()
+        assert first["cursor"] == 1 and first["results"][0]["outcome"] == "verified"
+        assert await mail.conversation_for_refs(account, ["day1@example.com"])
+        settings = integration_.service.settings
+        get = settings.get
+
+        async def deny_write(section):
+            if section == "grants":
+                return {"actions": {"mail.reconcile": "deny"}}, 2
+            return await get(section)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(settings, "get", deny_write)
+            assert (await client.post(job + "/resume", headers=admin)).status_code == 403
+        assert not await mail.conversation_for_refs(account, ["day2@example.com"])
+        live = make_mail(message_id="<new@example.com>",
+                         date=datetime(2026, 11, 2, tzinfo=timezone.utc))
+        response, _, _ = await asyncio.gather(
+            client.post(job + "/resume", headers=admin),
+            client.post(job + "/resume", headers=admin),
+            integration_.service.ingest(mailbox, live, folder="INBOX", uidvalidity=1,
+                                        uid=4, wake=True))
+        done = response.json()
+        assert done["status"] == "completed" and done["cursor"] == 2
+        assert [r["outcome"] for r in done["results"]] == ["verified", "verified"]
+        assert await mail.conversation_for_refs(account, ["day2@example.com"])
+        assert not await mail.conversation_for_refs(account, ["day3@example.com"])
+        assert not fake.sent and not await mail.list_drafts()

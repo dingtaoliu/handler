@@ -53,6 +53,19 @@ CREATE TABLE IF NOT EXISTS mail_accounts (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS mail_replays (
+    id TEXT PRIMARY KEY, account_id TEXT NOT NULL, actor TEXT NOT NULL,
+    mode TEXT NOT NULL, since_date TEXT NOT NULL, until_date TEXT NOT NULL,
+    skill TEXT NOT NULL, version TEXT NOT NULL, settings_version INTEGER,
+    sources TEXT NOT NULL, cursor INTEGER NOT NULL DEFAULT 0,
+    cancelled INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS mail_replays_account ON mail_replays (account_id);
+CREATE TABLE IF NOT EXISTS mail_replay_results (
+    job_id TEXT NOT NULL REFERENCES mail_replays(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL, source_id TEXT NOT NULL, event_key TEXT NOT NULL,
+    outcome TEXT NOT NULL, PRIMARY KEY (job_id, position)
+);
 CREATE TABLE IF NOT EXISTS mail_folders (
     account_id TEXT NOT NULL,
     folder TEXT NOT NULL,
@@ -399,7 +412,7 @@ class MailStore:
                             for table in ("mail_body_reads", "mail_body_summaries",
                                           "mail_full_read_receipts")]
                            + [(f"DELETE FROM {table} WHERE account_id = ?", (mailbox_id,))
-                            for table in ("mail_messages", "mail_refs", "mail_conversations",
+                            for table in ("mail_replays", "mail_messages", "mail_refs", "mail_conversations",
                                           "mail_folders", "mail_drafts", "mail_claims")]
                            + [("DELETE FROM mail_accounts WHERE id = ?", (mailbox_id,))]
                            + (self._store.due_statements(POLL_KIND, mailbox_id, None)

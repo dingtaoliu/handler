@@ -162,6 +162,10 @@ def mailboxes_router(service, mail_store, poller, auth: Authenticator,
             raise HTTPException(404, "mailbox not found")
         return mailbox
 
+    from .replay import replay_router
+
+    router.include_router(replay_router(service, mail_store, auth, readable_mailbox))
+
     def mailbox_summary(mailbox: Mailbox | ArchivedGmailMailbox) -> dict:
         return {"id": mailbox.id, "email": mailbox.email, "status": mailbox.status,
                 "last_sync_at": mailbox.last_sync_at,

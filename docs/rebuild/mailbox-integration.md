@@ -331,3 +331,26 @@ Errors are specific: certificate not verified (with the self-signed hint), TLS v
 - There is no IMAP IDLE support. It would cut latency on servers that have IDLE, but chengmail doesn't.
 - `mail_send` with `draft_id` sends the Handler draft. A draft edited by a human in webmail is not picked up.
 - Integration prompt hints are registered process-wide but are conditional ("If you have mail_* tools"). Wiring `PromptFragment`s into `build_instructions` per instance is phase 3 work.
+
+## Bounded replay (#22)
+
+With the tenant's admin bearer token, POST to
+`/api/mailboxes/{mailbox_id}/replays` with
+`{"since":"2026-11-01","until":"2026-11-03","mode":"preview"}`.
+The job snapshots up to 500 stored messages with live logical identities in
+the enabled account, ordered by UTC date and row id. The start is inclusive
+and the end exclusive. Requests over 366 days or 500 messages return 422.
+Older rows without logical identities are excluded.
+
+Use the returned `id` under the same URL. POST `/{id}/resume?limit=25`
+to process the next page (1–100 items), GET `/{id}` for the cursor and
+results, or POST `/{id}/cancel` to stop permanently between items.
+Retry resume after a lost response. Each result commits with its cursor
+and any repair. Repeat until completed or cancelled.
+
+Preview is the default. It reports missing Message-ID links as
+`would_restore`. Create a separate job with mode `apply` to restore them.
+The mailbox-reconcile skill verifies the link against the stored conversation
+and leaves conflicting mappings untouched. Each dispatch checks skill settings
+and grants (`mail.inspect` or `mail.reconcile`). Only allow proceeds.
+Replay has no live event, model, outbound tool, approval or scheduler path.
