@@ -257,7 +257,8 @@ class Gateway:
             run_id=ctx.run_id, thread_key=ctx.thread_key,
             actor=ctx.acting_as or ctx.user_id, tool=spec.name, action=spec.action,
             decision=decision, status=status, args_digest=_digest(args),
-            args_preview=_preview(args), result_size=result_size,
+            args_preview="[outcome report]" if spec.action == "task.report" else _preview(args),
+            result_size=result_size,
             duration_ms=duration_ms, error=error, approval_id=approval_id,
             at=self._clock(),
         )

@@ -1,5 +1,11 @@
 # Handoff: handler rebuild
 
+## 2027-01-01 Per-source mail outcomes (#20, not deployed)
+
+- [Task outcomes](task-outcomes.md) now account for each processed mail event.
+  Admins can query `/api/outcomes/missing` and `/api/outcomes/events/{event_id}`.
+  Both stores create `task_sources` and `task_dispositions` on first use.
+
 ## 2027-01-01 Mail and schedules through shared automation policies (#19, not deployed)
 
 - `mail.received`, `mail.sent`, legacy `email.received` and `automation.fired`

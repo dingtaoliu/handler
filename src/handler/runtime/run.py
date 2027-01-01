@@ -49,7 +49,7 @@ from .observability.recorder import RawSink, StepRecorder
 from .settings import EfficiencySettings, HarnessNotAllowed, SettingsService, check_harness
 from .sinks import RUN_FINISHED, DomainEvent
 from .tasks import publish_task
-from .task_outcomes import bind_run_task
+from .task_outcomes import bind_run_task, source_note
 from .store.base import Store
 from .uploads import UploadedFile, UploadStore
 from .types import (
@@ -228,6 +228,8 @@ def render_turn(events: list[Event]) -> str:
         else:
             body = json.dumps(ev.payload, ensure_ascii=False, default=str)
             parts.append(f'<event type="{ev.type}" source="{ev.source}">\n{body}\n</event>')
+    if note := source_note(events):
+        parts.append(note)
     return "\n\n".join(parts)
 
 

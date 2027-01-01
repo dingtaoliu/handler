@@ -298,3 +298,80 @@ async def test_skills_settings_api_and_run_record(tenants, tmp_path):
         "meeting-notes": "1.0"}  # no gmail tools here, so send-follow-ups is left out
     assert "# Skill: meeting-notes (v1.0)" in harness.requests[0].instructions
     assert "weekly-digest" not in harness.requests[0].instructions
+
+
+async def test_mail_outcomes_reconcile_batch_after_timeout(tenants, caplog):
+    from fastapi import FastAPI
+    from handler.runtime.auth import Authenticator
+    from handler.runtime.gateway import Gateway, GrantPolicy
+    from handler.runtime.settings import GrantsSettings
+    from handler.runtime.task_outcomes import bind_run_task, capture_receipt, outcome_view
+    from handler.runtime.tools.outcomes import OutcomeTools
+    from handler.runtime.types import Event, Lane, Run, RunStatus, ThreadSpec, ThreadType, utcnow
+    from handler.runtime.web.tasks_api import tasks_router
+
+    store = tenants["a"].store
+    key = "email:owner:batch"
+    spec = ThreadSpec(key, ThreadType.EMAIL, Lane.BACKGROUND, harness="codex")
+    events = [Event("email.received", "email", {"body": "private-body"}, name,
+                    thread_key=key) for name in ("first", "second")]
+    for event in events:
+        await store.put(event, spec)
+    ids = [e.id for e in events]
+
+    async def start(name):
+        lease, = await store.claim("worker", Lane.BACKGROUND, 1, 60)
+        run = Run(name, key, lease.version, ids, RunStatus.RUNNING, "codex", None)
+        assert await store.create_run(lease, run)
+        await bind_run_task(store, run, events, spec)
+        return lease, run, RunContext(name, key, "owner", "owner")
+
+    async def emit(event):
+        pass
+
+    gateway = Gateway(store, GrantPolicy(GrantsSettings().model_dump(mode="json")), emit_event=emit)
+    gateway.register(OutcomeTools(store))
+
+    async def report(ctx, *items):
+        result = await gateway.call(ctx, "record_outcome", {"findings": list(items)})
+        assert not result.is_error, result.content
+        return result.content
+
+    lease, run, ctx = await start("attempt1")
+    claim = {"event_id": ids[0], "disposition": "created", "tool": "save"}
+    review = {"event_id": ids[0], "key": "line2", "disposition": "review",
+              "unresolved_fields": ["quantity"]}
+    assert (await report(ctx, claim, review))["recorded"][0]["verification"] == "unverified"
+    assert set(await store.unaccounted_sources()) == set(ids)
+    receipt = await capture_receipt(store, ctx, "save", {"id": 7}, "ok")
+    run.status, run.finished_at = RunStatus.FAILED, utcnow()
+    assert await store.finish_run(lease, run)
+    await store.fail(lease, "timeout after commit", 0)
+    app = FastAPI()
+    app.include_router(tasks_router(store, RunEventBus(), Authenticator(store, "admin-key")))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
+        url = "/api/outcomes/missing"
+        assert (await client.get(url)).status_code == 401
+        client.headers["Authorization"] = "Bearer admin-key"
+        missing = (await client.get(url)).json()
+        assert {s["state"] for s in missing["items"]} == {"missing", "unverified"}
+        assert all(s["retry_state"] == "retry_pending" for s in missing["items"])
+        lease, run, ctx = await start("attempt2")
+        assert (await report(ctx))["writes"][ids[0]][0]["id"] == receipt
+        verified = dict(claim, receipt_id=receipt)
+        result = await report(ctx, verified, dict(verified, event_id=ids[1]))
+        assert result["open_sources"] == [ids[1]]
+        run.status, run.finished_at = RunStatus.COMPLETED, utcnow()
+        assert await store.finish_run(lease, run)
+        assert await store.complete(lease, run.id, ids)
+        assert (await outcome_view(store, run.id))["outcome"] == "partial"
+        response = await client.get("/api/outcomes/events/" + ids[0])
+        assert "private-body" not in response.text + caplog.text
+        item = response.json()
+        assert item["version"] == "task-outcome/2"
+        assert [a["status"] for a in item["attempts"]] == ["failed", "completed"]
+        assert item["retry_state"] == "completed"
+        line, main = item["findings"]
+        assert line["unresolved_fields"] == ["quantity"]
+        assert main["receipt"]["id"] == receipt and main["verification"] == "verified"
+        assert [s["event_id"] for s in (await client.get(url)).json()["items"]] == [ids[1]]

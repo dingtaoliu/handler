@@ -3,6 +3,8 @@
 GET /api/tasks              one page of tasks, newest first
 GET /api/tasks/stream       SSE of `task_updated` messages only
 GET /api/tasks/{run_id}     one task; admins also get its `steps` debug trace
+GET /api/outcomes/missing     source events with no verified disposition (admins)
+GET /api/outcomes/events/{id} one source event's findings, receipts and retries (admins)
 
 Non-chat threads are shared with every user of the instance, so any
 authenticated principal may list them. The step trace (tool arguments and
@@ -20,6 +22,7 @@ from fastapi.responses import StreamingResponse
 
 from ..auth import Authenticator, Principal, can_see_thread
 from ..bus import RunEventBus
+from ..task_outcomes import OUTCOME_VERSION, missing_outcomes, sources_view
 from ..tasks import TASK_UPDATED, get_task, list_tasks
 from .app import sse_stream
 
@@ -72,5 +75,23 @@ def tasks_router(store: Any, bus: RunEventBus, auth: Authenticator) -> APIRouter
         if item is None or not can_see_thread(principal, item["thread_key"]):
             raise HTTPException(404, "task not found")
         return jsonable_encoder(item)
+
+    admin_dep = Depends(auth.require_admin)
+
+    @router.get("/api/outcomes/missing")
+    async def outcomes_missing(include_failed: bool = False,
+                               limit: int = Query(100, ge=1, le=500),
+                               principal: Principal = admin_dep) -> Any:
+        if not hasattr(store, "unaccounted_sources"):
+            return {"version": OUTCOME_VERSION, "items": []}
+        return jsonable_encoder(await missing_outcomes(store, include_failed=include_failed,
+                                                       limit=limit))
+
+    @router.get("/api/outcomes/events/{event_id}")
+    async def outcome_event(event_id: str, principal: Principal = admin_dep) -> Any:
+        items = await sources_view(store, [event_id])
+        if not items or not items[0]["attempts"]:
+            raise HTTPException(404, "no outcome tracked for this event")
+        return jsonable_encoder({"version": OUTCOME_VERSION, **items[0]})
 
     return router

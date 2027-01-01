@@ -1,0 +1,39 @@
+{
+  "version": "task-outcome/2",
+  "event_id": "evt_42",
+  "event_type": "mail.received",
+  "source": "mailbox",
+  "thread_key": "email:owner:42",
+  "received_at": "2027-01-01T10:00:00+00:00",
+  "state": "accounted",
+  "retry_state": "completed",
+  "attempts": [
+    {
+      "run_id": "run_1",
+      "task_id": "task_42",
+      "status": "completed",
+      "started_at": "2027-01-01T10:00:01+00:00",
+      "finished_at": "2027-01-01T10:00:10+00:00"
+    }
+  ],
+  "findings": [
+    {
+      "key": "main",
+      "disposition": "created",
+      "verification": "verified",
+      "tool": "save",
+      "entity": "rfq:7",
+      "unresolved_fields": ["quantity"],
+      "reason": null,
+      "run_id": "run_1",
+      "updated_at": "2027-01-01T10:00:09+00:00",
+      "receipt": {
+        "id": "receipt_1",
+        "tool": "save",
+        "status": "ok",
+        "run_id": "run_1",
+        "created_at": "2027-01-01T10:00:08+00:00"
+      }
+    }
+  ]
+}

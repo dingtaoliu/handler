@@ -89,6 +89,14 @@ async def build_instruction_components(
             "Use calculate for any sum, conversion or total you report; never use web search "
             "for arithmetic. Add only figures that belong together (alternative options are "
             "not added)."))
+    if thread_type != ThreadType.CHAT and "record_outcome" in (available_tools or ()):
+        sections.append(PromptComponent("outcome_guidance",
+            "For listed sources check record_outcome with empty findings before repeating any "
+            "write and to look up write receipt IDs. Reconcile previous successes without "
+            "repeating them. Call record_outcome before finishing "
+            "with at least one finding per listed event. Say created or updated only for a "
+            "change a write tool made successfully, and give its tool and receipt_id. Use several findings "
+            "with distinct keys when one message holds several items."))
     if has_tools("gmail_"):
         sections.append(PromptComponent("gmail_tool_guidance",
             "If you have gmail_* tools: search, read and draft email; humans review drafts. "
