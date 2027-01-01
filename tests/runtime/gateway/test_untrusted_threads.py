@@ -202,3 +202,34 @@ def test_crontal_mail_threads_are_untrusted(call_spec):
                                                           "json": body})
         assert decision == Decision.ASK, (method, path)
         assert "crontal_mail thread carries outside input" in reason
+
+
+@pytest.mark.parametrize("key", [
+    "mail:mbx1:conv1", "mail:1:action_0123456789abcdef",
+    "chat:1:action_0123456789abcdef", "automation:daily",
+    "automation:1:action_0123456789abcdef",
+])
+def test_forwarded_input_and_retry_keep_private_boundary(call_spec, key):
+    policy = GrantPolicy({"actions": {"crontal_api.call": "allow", "mail.send": "allow"}})
+    correction = {"method": "PATCH", "path": "/api/v1/operations/partners/4",
+                  "json": {"notes": "Corrected from invoice"}}
+    evidence = {"method": "POST", "path": "/api/v1/files/upload",
+                "upload_file": "invoice.pdf", "form": {"folder_id": 7}}
+    for attempt in ("first", "retry"):
+        ctx = RunContext(attempt, key, user_id="1", acting_as="1")
+        for args in (correction, evidence):
+            assert policy.decide(ctx, call_spec, args)[0] == Decision.ALLOW
+            assert GrantPolicy().decide(ctx, call_spec, args)[0] == Decision.ASK
+        for args in (
+            {**correction, "method": "DELETE"},
+            {**correction, "path": correction["path"] + "/approve"},
+            {**correction, "json": {"role": "admin"}},
+            {**correction, "json": {"notes": {"status": "published"}}},
+            {**correction, "query": {"notify": True}},
+            {**evidence, "form": {"visibility": "public"}},
+            {"method": "PUT", "path": "/api/v1/bid/3", "json": {"status": "submitted"}},
+            {"method": "POST", "path": "/api/v1/rfq", "json": {"publish": True}},
+            {"method": "POST", "path": "/api/v1/message/chat/4"},
+        ):
+            assert policy.decide(ctx, call_spec, args)[0] == Decision.ASK
+        assert policy.decide(ctx, spec("mail.send", Risk.WRITE_EXTERNAL), {})[0] == Decision.ASK

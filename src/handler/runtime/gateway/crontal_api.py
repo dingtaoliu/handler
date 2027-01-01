@@ -73,51 +73,56 @@ def _hidden(path: str) -> bool:
 
 
 # ── outward calls ─────────────────────────────────────────────────────────
-# Writes that put the acting merchant's data in front of someone outside it.
-# On threads fed by outside input (email, crontal notifications) these always
-# need approval (gateway/policy.py); writes that stay inside the merchant don't.
-# Default deny: a write is "inside" only under _INSIDE_WRITES and not matched
-# by _OUTWARD_WRITES, so new Crontal areas start out as outward.
-_INSIDE_WRITES = (
-    # Not /api/v1/supply_listing: listings are active (on the public marketplace)
-    # as soon as they are created, so writes there are outward.
-    "/api/v1/rfq", "/api/v1/demand_listing", "/api/v1/bid",
-    "/api/v1/contact", "/api/v1/files", "/api/v1/operations", "/api/v1/notification",
-    "/api/v1/inventory", "/api/v1/products",
+# Match whole operations, including the verb. A new subroute or payload
+# field must be reviewed before an unattended run can use it.
+RFQ_FIELDS = {"name", "description", "notes", "deadline", "status"}
+LISTING_FIELDS = {"quantity", "unit", "description", "notes", "product_id"}
+_PRIVATE_WRITES = (
+    ("POST", r"rfq", RFQ_FIELDS),
+    ("PUT", r"rfq/[0-9]+", RFQ_FIELDS),
+    ("POST", r"demand_listing", LISTING_FIELDS | {"rfq_id"}),
+    ("PUT", r"demand_listing/[0-9]+", LISTING_FIELDS),
+    ("POST", r"bid/start", {"rfq_id"}),
+    ("PUT", r"bid/[0-9]+", {"terms", "notes", "currency", "status"}),
+    ("POST", r"bid/[0-9]+/upload", {"description"}),
+    ("POST", r"files/upload", {"folder_id", "description", "name"}),
+    ("POST", r"contact", {"name", "email", "phone", "notes"}),
+    ("PATCH", r"operations/partners/[0-9]+", {"name", "notes", "email", "phone"}),
+    ("PATCH", r"operations/imports/[0-9]+/records/[0-9]+",
+     {"name", "description", "notes", "quantity", "unit"}),
+    ("POST", r"notification/[0-9]+/read", set()),
 )
-_OUTWARD_WRITES = [
-    (re.compile(r"^/api/v1/rfq/[^/]+/share"), "emails or shares an RFQ"),
-    (re.compile(r"^/api/v1/bid/[^/]+/lock$"), "submits a bid to the buyer"),
-    (re.compile(r"^/api/v1/bid/token/[^/]+/revisions$"), "revises a submitted bid"),
-    (re.compile(r"^/api/v1/bid/[^/]+/respond$"), "answers a supplier's bid"),
-    # Belt and braces for future routes inside the areas above.
-    (re.compile(r"(share|invite|publish|submit|send|email|message|public|token)", re.I),
-     "shares, sends or publishes"),
-]
-# Writes whose `status` in the body decides: anything but draft is visible
-# to other merchants (publishing generates the share link; closing notifies).
-_STATUS_WRITES = re.compile(r"^/api/v1/rfq(/[^/]+)?$")
+
+
+def private_fields(body: Any, allowed: set[str]) -> bool:
+    """Only reviewed scalar fields. Nested operations are not corrections."""
+    return (isinstance(body, dict) and body.keys() <= allowed
+            and all(isinstance(value, (str, int, float)) and not isinstance(value, bool)
+                    for value in body.values())
+            and str(body.get("status", "draft")).lower() == "draft")
 
 
 def outward_call(args: dict[str, Any]) -> str | None:
-    """Why this crontal_api_call leaves the merchant, or None if it stays inside."""
+    """Return a reason to ask unless the effect is known to be private."""
     method = str(args.get("method", "")).upper()
-    path = str(args.get("path", "")).split("?", 1)[0]
+    path = args.get("path", "")
     if CrontalApiTools._check_path(path) is not None:
         return "has an invalid path"
     if method == "GET":
         return None
-    if not _under(path, _INSIDE_WRITES):
-        return f"writes to {path}, which reaches people outside the merchant"
-    for pattern, why in _OUTWARD_WRITES:
-        if pattern.search(path):
-            return why
-    if _STATUS_WRITES.match(path):
-        for source in (args.get("json"), args.get("form")):
-            status = source.get("status") if isinstance(source, dict) else None
-            if status is not None and str(status).strip().lower() != "draft":
-                return f"sets an RFQ's status to {status!r} (visible to suppliers)"
-    return None
+    if args.get("query"):
+        return "uses unreviewed write parameters"
+    for verb, route, fields in _PRIVATE_WRITES:
+        if method != verb or not re.fullmatch(API_PREFIX + route, path):
+            continue
+        if args.get("upload_file") and (
+                not path.endswith("/upload") or (args.get("upload_field") or "file") != "file"):
+            return "uses an unreviewed upload"
+        for body in (args.get("json"), args.get("form")):
+            if body is not None and not private_fields(body, fields):
+                return "may change more than private draft or evidence fields"
+        return None
+    return "has no reviewed private write operation"
 
 
 # ── destructive calls ─────────────────────────────────────────────────────

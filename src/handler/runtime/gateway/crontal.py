@@ -12,6 +12,7 @@ from typing import Any
 
 from ..context import RunContext
 from .credentials import UpstreamAccess
+from .crontal_api import LISTING_FIELDS, RFQ_FIELDS, private_fields
 from .crontal_identity import (
     ON_BEHALF_OF_HEADER,
     CrontalIdentityClient,
@@ -29,13 +30,21 @@ _OBO = ":obo:"
 _MAIL = ":mail:"
 
 
-def _status_outward(args: dict[str, Any]) -> str | None:
-    """Any status but draft makes the RFQ visible to suppliers (or notifies them)."""
-    for source in (args, *(v for v in args.values() if isinstance(v, dict))):
-        status = source.get("status")
-        if status is not None and str(status).strip().lower() != "draft":
-            return f"sets an RFQ's status to {status!r} (visible to suppliers)"
-    return None
+def _rfq_outward(args: dict[str, Any]) -> str | None:
+    outer = {k: v for k, v in args.items() if k != "fields"}
+    if (private_fields(outer, RFQ_FIELDS | {"rfq_id"})
+            and private_fields(args.get("fields", {}), RFQ_FIELDS)):
+        return None
+    return "may change more than private RFQ fields"
+
+
+def _listings_outward(args: dict[str, Any]) -> str | None:
+    listings = args.get("listings", [])
+    if (private_fields({k: v for k, v in args.items() if k != "listings"}, {"rfq_id"})
+            and isinstance(listings, list)
+            and all(private_fields(item, LISTING_FIELDS) for item in listings)):
+        return None
+    return "may change more than private listing fields"
 
 
 # Crontal tool name → handler curation. Reads are allowed by default; anything
@@ -49,20 +58,19 @@ CRONTAL_TOOLS: dict[str, dict[str, Any]] = {
     "app_get_demand_listing": {"risk": "read", "rename": "get_demand_listing"},
     "app_get_shape_definitions": {"risk": "read", "rename": "get_shape_definitions"},
     "app_create_rfq": {"risk": "write_external", "rename": "create_rfq",
-                       "outward": _status_outward},
+                       "outward": _rfq_outward},
     "app_update_rfq": {"risk": "write_external", "rename": "update_rfq",
-                       "outward": _status_outward},
+                       "outward": _rfq_outward},
     "app_publish_rfq": {"risk": "write_external", "rename": "publish_rfq",
                         "outward": lambda args: "publishes an RFQ to suppliers"},
     # A received RFQ is private to the merchant, never published, and the buyer is
     # not notified; it waits for the seller's review in the app.
     "app_create_received_rfq": {"risk": "write_external", "rename": "create_received_rfq",
-                                "outward": lambda args: None},
+                                "outward": _rfq_outward},
     "app_add_demand_listings": {"risk": "write_external", "rename": "add_demand_listings",
-                                "outward": lambda args: None},
+                                "outward": _listings_outward},
     "app_delete_demand_listings": {"risk": "write_external",
-                                   "rename": "delete_demand_listings",
-                                   "outward": lambda args: None},
+                                   "rename": "delete_demand_listings"},
     # Shapes are a shared catalogue: no `outward`, so it always counts as outward.
     "app_define_shape": {"risk": "write_external", "rename": "define_shape"},
 }

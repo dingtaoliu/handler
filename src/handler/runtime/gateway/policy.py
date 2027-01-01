@@ -22,7 +22,7 @@ from fnmatch import fnmatchcase
 from typing import Any
 
 from ..context import RunContext
-from ..event_rules import is_observation_key
+from ..event_rules import is_action_key, is_observation_key
 from ..types import Decision, Risk
 from .base import ToolSpec
 
@@ -66,6 +66,16 @@ OBSERVATION_BLOCKED_ACTIONS = frozenset({
 
 def thread_type_of(ctx: RunContext) -> str:
     return ctx.thread_key.partition(":")[0]
+
+
+def requires_input_floor(ctx: RunContext) -> bool:
+    """Rules and schedules may forward outside content even on a chat source.
+
+    The durable thread key survives retries and continuations. Never infer
+    authority from the prompt, tool arguments or the current event's sender.
+    """
+    kind = thread_type_of(ctx)
+    return kind in UNTRUSTED_THREAD_TYPES or kind == "automation" or is_action_key(ctx.thread_key)
 
 
 def floor_reason(spec: ToolSpec, args: dict[str, Any]) -> str | None:
@@ -113,7 +123,7 @@ def strict_floor(ctx: RunContext, spec: ToolSpec, args: dict[str, Any],
         return Decision.DENY, "running code is not included in this plan"
     if spec.risk != Risk.WRITE_EXTERNAL or decision == Decision.DENY:
         return decision, reason
-    if thread_type_of(ctx) in UNTRUSTED_THREAD_TYPES:
+    if requires_input_floor(ctx):
         why = always_ask_reason(spec, args)
         if why is None and spec.outward is None:
             why = "acts outside the merchant"  # unclassified, so every call counts as outward
@@ -171,7 +181,7 @@ class GrantPolicy:
         if decision == Decision.ALLOW and (why := always_ask_reason(spec, args)):
             return Decision.ASK, f"{reason} would allow, but it {why}: approval needed"
         thread_type = thread_type_of(ctx)
-        if decision == Decision.ALLOW and thread_type in UNTRUSTED_THREAD_TYPES:
+        if decision == Decision.ALLOW and requires_input_floor(ctx):
             if why := floor_reason(spec, args):
                 return Decision.ASK, (f"{reason} would allow, but this {thread_type} thread "
                                       f"carries outside input and {why}: approval needed")
