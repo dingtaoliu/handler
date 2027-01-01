@@ -375,3 +375,72 @@ async def test_mail_outcomes_reconcile_batch_after_timeout(tenants, caplog):
         assert line["unresolved_fields"] == ["quantity"]
         assert main["receipt"]["id"] == receipt and main["verification"] == "verified"
         assert [s["event_id"] for s in (await client.get(url)).json()["items"]] == [ids[1]]
+
+
+async def test_crontal_skill_provisioning(tenants, tmp_path):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from fastapi import FastAPI
+
+    from handler.runtime.auth import Authenticator
+    from handler.runtime.integrations.crontal import CrontalIntegration
+    from handler.runtime.integrations.crontal.skills import load_skills
+    from handler.runtime.settings import SettingsService
+    from handler.runtime.store.sqlite import SQLiteStore
+    from handler.runtime.tenancy.platform_api import platform_router
+    from handler.runtime.web.settings_api import settings_router
+
+    registry = sample_registry()
+    registry.register(CrontalIntegration)
+    loaded = registry.load(["sample", "crontal"])
+    a, b = tenants.values()
+
+    @asynccontextmanager
+    async def use(name):
+        yield SimpleNamespace(settings=tenants[name], parts=SimpleNamespace(integrations=loaded))
+
+    merchants = {1: SimpleNamespace(name="a", enabled=True),
+                 2: SimpleNamespace(name="b", enabled=True)}
+    directory = SimpleNamespace(get_by_merchant=AsyncMock(side_effect=merchants.get))
+    host = SimpleNamespace(services=SimpleNamespace(tenants=SimpleNamespace(use=use)))
+    app = FastAPI()
+    app.include_router(platform_router(directory, host, "platform"))
+    app.include_router(settings_router(a, Authenticator(a.store, "admin")))
+    url = "/platform/tenants/1/crontal/skills"
+    skill = dict(name="example", version="1", instructions="First", default_enabled=True,
+                 thread_types=["chat", "mail"], tools=["memory_save"])
+    body = {"skills": [skill]}
+    admin = {"Authorization": "Bearer admin"}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t",
+                                 headers={"Authorization": "Bearer platform"}) as client:
+        assert (await client.put(url, json=body, headers=admin)).status_code == 401
+        assert (await client.put("/api/settings/skills", json=body, headers=admin)).status_code == 422
+        bad = {"skills": [dict(skill, grants={"send": "allow"})]}
+        assert (await client.put(url, json=bad)).status_code == 422
+        assert (await client.put(url, json=body)).json() == {"merchant_id": 1, "installed": 1}
+        assert (await client.put(url, json=body)).json()["installed"] == 0
+        for kind in ("chat", "mail"):
+            assert "First" in (await prompt(a, kind))["skill.example"]
+        assert "example" not in await used(a, "mail", tools=set())
+        pin = {"overrides": {"example": {"version": "1"}}}
+        await a.put("skills", pin, "owner", None)
+        second = dict(skill, version="2", instructions="Second")
+        for conflict in (dict(skill, version="1.0", instructions="Changed"),
+                         dict(skill, name="meeting-notes")):
+            assert (await client.put(url, json={"skills": [second, conflict]})).status_code == 409
+            assert a.skill_catalog.versions("example") == ["1"]
+        assert (await client.put(url, json={"skills": [second]})).json()["installed"] == 1
+        assert (await used(a, "mail"))["example"] == ("1", "override")
+        assert (await client.put(url.replace("/1/", "/2/"), json=body)).json()["installed"] == 1
+        assert b.skill_catalog.versions("example") == ["1"]
+
+    restarted = SettingsService(SQLiteStore(tmp_path / "a.db"))
+    try:
+        await load_skills(restarted, loaded)
+        assert (await used(restarted, "chat"))["example"] == ("1", "override")
+        await restarted.put("skills", {"overrides": {}}, "owner", 1)
+        assert (await used(restarted, "mail"))["example"] == ("2", "default")
+    finally:
+        await restarted.store.close()

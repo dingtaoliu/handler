@@ -75,3 +75,44 @@ When a run uses any skill, its first step is a `skills` step (`StepKind.SKILLS`)
 with `data = {"skills": [{name, version, source, integration}], "settings_version"}`.
 `source` is `override` when the tenant set anything for that skill, else `default`.
 The `run skills` log line carries the same data.
+
+## Crontal provisioning and upgrades (#24)
+
+On a [registry host](tenant-registry.md), first create the merchant with
+`PUT /platform/tenants/{merchant_id}` and include `crontal` in its integrations.
+For an existing enabled tenant with Crontal, go straight to the install request.
+Use the host root and the registry's merchant ID. Only the provisioning service
+holds `HANDLER_PLATFORM_KEY`. Tenant admin keys and user tokens cannot install.
+
+```http
+PUT /platform/tenants/42/crontal/skills HTTP/1.1
+Authorization: Bearer <HANDLER_PLATFORM_KEY>
+Content-Type: application/json
+
+{"skills":[{"name":"example-notes","version":"1.0","default_enabled":true,
+            "thread_types":["chat","mail"],"tools":["memory_save"],
+            "instructions":"Summarize the supplied notes in two sentences."}]}
+```
+
+Send a JSON object with a parsed array of the manifest entries described above.
+The response is HTTP 200 with `{"merchant_id":42,"installed":1}`. The count
+covers only new versions. An identical retry returns zero and writes nothing.
+Installation is explicit per tenant. The private catalog persists in that
+tenant's versioned store outside the public settings sections.
+
+Install before saving overrides. To upgrade, repeat the request with version
+`1.1` and the new text. Subsequent runs pick the highest version unless pinned.
+Omitted versions remain available for replay. Existing overrides stay intact.
+To hold or restore the old version, save
+`{"overrides":{"example-notes":{"version":"1.0"}}}` through the settings API,
+preserving other overrides. No restart is needed. Inspect the versions with
+`GET /api/settings/skills`. Installation never grants a required tool.
+
+Errors leave the entire batch unapplied.
+
+- 401 for invalid platform credentials and 404 for an unknown merchant.
+- 422 for invalid JSON or manifest fields, including permission fields.
+- 409 for a disabled tenant, unavailable Crontal integration, catalog collision,
+  or changed content at an existing version (including aliases like 1 and 1.0).
+  Publish changes under a fresh version. On a concurrent write conflict, retry
+  the same request.

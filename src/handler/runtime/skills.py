@@ -77,6 +77,20 @@ def version_key(version: str) -> tuple[int, ...]:
     return parts + (0,) * (3 - len(parts))
 
 
+class SkillBundle(BaseModel):
+    """Parsed integration manifest, with the same entries as the YAML catalog."""
+
+    model_config = ConfigDict(extra="forbid")
+    skills: list[SkillManifest]
+
+    @field_validator("skills")
+    @classmethod
+    def _valid_versions(cls, entries: list[SkillManifest]) -> list[SkillManifest]:
+        for entry in entries:
+            version_key(entry.version)
+        return entries
+
+
 def load_manifest(path: Path | str) -> list[SkillManifest]:
     """Skills from a YAML manifest: `skills: [{name, version, instructions, ...}]`."""
     data = yaml.safe_load(Path(path).read_text()) or {}

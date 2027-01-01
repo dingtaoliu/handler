@@ -1005,12 +1005,17 @@ async def _build_tenant_context(args, env, *, host, base_path, instance_name, re
             store, InstanceDefaults(args.model, args.reasoning_effort),
             section_defaults=_settings_defaults(integrations, legacy_crontal and bool(
                 args.crontal_url)))
+        if "crontal" in integrations.names:
+            from .integrations.crontal.skills import load_skills
+
+            await load_skills(settings, integrations)
+        else:
+            settings.skill_catalog = integrations.skill_catalog()
         await settings.seed_from_files(
             Path(args.handler_yaml).expanduser() if args.handler_yaml else None,
             Path(args.agent_md).expanduser() if args.agent_md else None,
         )
         settings.allowed_harnesses = allowed_harnesses
-        settings.skill_catalog = integrations.skill_catalog()
         check_harness(args.default_harness, allowed_harnesses,
                       f"{instance_name or 'main'}: HANDLER_DEFAULT_HARNESS")
         if args.default_harness:

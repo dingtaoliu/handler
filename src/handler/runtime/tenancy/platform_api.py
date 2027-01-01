@@ -16,6 +16,8 @@ from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..integrations.crontal.skills import load_skills
+from ..skills import SkillBundle, SkillConfigError
 from ..observability.logging import worker_event
 from ..settings import HarnessName, HarnessNotAllowed, check_harness
 from .host import TenantHost
@@ -112,6 +114,22 @@ def platform_router(registry: TenantRegistry, host: TenantHost, platform_key: st
         if admin_key is not None:
             payload["admin_key"] = admin_key
         return JSONResponse(_jsonable(payload), status_code=201 if created else 200)
+
+    @router.put("/tenants/{merchant_id}/crontal/skills")
+    async def install_skills(merchant_id: int, body: SkillBundle,
+                             authorization: str | None = Header(None)):
+        check(authorization)
+        tenant = await known(merchant_id)
+        if not tenant.enabled:
+            raise HTTPException(409, "tenant disabled")
+        async with host.services.tenants.use(tenant.name) as context:
+            if context is None or "crontal" not in context.parts.integrations.names:
+                raise HTTPException(409, "Crontal integration unavailable")
+            try:
+                added = await load_skills(context.settings, context.parts.integrations, body)
+            except SkillConfigError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            return {"merchant_id": merchant_id, "installed": added}
 
     async def set_enabled(merchant_id: int, enabled: bool):
         tenant = await known(merchant_id)
