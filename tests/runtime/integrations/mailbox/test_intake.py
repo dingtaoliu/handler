@@ -1,6 +1,9 @@
 """Email intake copies filed under the read-only `intake` mail account."""
+import asyncio
 import base64
+import datetime as dt
 import json
+from datetime import datetime, timezone
 
 import pytest
 from fastapi import FastAPI
@@ -150,3 +153,139 @@ def test_integration_archives_only_with_email_intake(env, tmp_path, email_secret
     assert bool(observers) is archived and (tools.intake is not None) is archived
     if archived:
         assert observers[0] is tools.intake and observers[0].address == "contact@crontal.ai"
+
+
+# ── repeated deliveries across connected accounts (#17) ────────────────────
+
+QUOTE = dict(subject="RFQ 304 pipe", sender="Li <li@client.cn>",
+             to="sales@example.cn, boss@example.cn", body="Quote 20 t of 304 pipe.",
+             message_id="<rfq-17@client.cn>",
+             attachments=[("spec.pdf", b"%PDF spec v1", "application/pdf")])
+
+
+async def _copies(env, **changes):
+    return make_mail(**{**QUOTE, "date": QUOTE_DATE, **changes})
+
+
+QUOTE_DATE = datetime(2027, 1, 1, 9, 30, tzinfo=timezone.utc)
+
+
+async def _received(env):
+    return [e for e in await env.events() if e["type"] == "mail.received"]
+
+
+async def test_copies_in_two_accounts_share_one_processing_claim(env, tmp_path):
+    from handler.runtime.integrations.mailbox.identity import CLAIM_LEASE_SECONDS
+    from handler.runtime.store.sqlite import SQLiteStore
+
+    from .conftest import Env
+
+    sales = await env.add_mailbox()
+    boss = await env.add_mailbox(label="Boss", email="boss@example.cn",
+                                 username="boss@example.cn", owner_user_id="8")
+    raw = await _copies(env)
+
+    # An interrupted first attempt: the winning copy's event write fails once.
+    real_put, failures = env.store.put, []
+
+    async def flaky_put(event, spec):
+        if not failures:
+            failures.append(event.idempotency_key)
+            raise RuntimeError("process killed")
+        return await real_put(event, spec)
+
+    env.store.put = flaky_put
+    outcomes = await asyncio.gather(
+        *(env.service.ingest(box, raw, folder="INBOX", uidvalidity=1, uid=1, wake=True)
+          for box in (sales, boss)), return_exceptions=True)
+    env.store.put = real_put
+    assert sorted(map(str, outcomes)) == ["copy", "process killed"]
+    assert await _received(env) == []
+
+    # The interrupted copy is fetched again (its cursor never advanced): it
+    # finishes its own claim; the other account's copy stays a duplicate.
+    winner = sales if isinstance(outcomes[0], Exception) else boss
+    loser = boss if winner is sales else sales
+    assert await env.service.ingest(winner, raw, folder="INBOX", uidvalidity=1, uid=1,
+                                    wake=True) == "woke"
+    assert await env.service.ingest(winner, raw, folder="INBOX", uidvalidity=1, uid=1,
+                                    wake=True) == "duplicate"
+    assert await env.service.ingest(loser, raw, folder="INBOX", uidvalidity=1, uid=1,
+                                    wake=True) == "duplicate"
+
+    rows = [await env.mail_store.find_message(box.id, "rfq-17@client.cn")
+            for box in (winner, loser)]
+    assert len({r["id"] for r in rows}) == 2  # both copies kept, one per account
+    assert rows[0]["logical_id"] == rows[1]["logical_id"]
+    assert rows[0]["disposition"] == "original" and rows[1]["disposition"] == "duplicate"
+    assert rows[1]["original_id"] == rows[0]["id"] and not rows[1]["woke"]
+    (event,) = await _received(env)
+    payload = json.loads(event["payload"])
+    assert payload["id"] == rows[0]["id"] and payload["mailbox_id"] == winner.id
+    assert payload["processing"] == {"logical_id": rows[0]["logical_id"],
+                                     "disposition": "original"}
+
+    # A changed attachment under the same Message-ID is a distinct revision,
+    # in the account that already holds the original, and is processed.
+    changed = await _copies(env, attachments=[("spec.pdf", b"%PDF spec v2",
+                                               "application/pdf")])
+    assert await env.service.ingest(winner, changed, folder="INBOX", uidvalidity=1, uid=2,
+                                    wake=True) == "woke"
+    assert await env.service.ingest(loser, changed, folder="INBOX", uidvalidity=1, uid=2,
+                                    wake=True) == "copy"
+    revision = next(r for r in await env.mail_store.search([winner.id])
+                    if r["disposition"] == "revision")
+    assert revision["logical_id"] != rows[0]["logical_id"]
+    assert revision["revision_of"] == rows[0]["logical_id"]
+    assert len(await _received(env)) == 2
+    # A forward with new instructions is a new message, processed on its own.
+    forward = await _copies(env, message_id="<fwd-17@example.cn>", subject="Fwd: RFQ 304 pipe",
+                            body="Please quote this one too.\n\n> Quote 20 t of 304 pipe.")
+    assert await env.service.ingest(loser, forward, folder="INBOX", uidvalidity=1, uid=3,
+                                    wake=True) == "woke"
+
+    # Downstream: the duplicate names the original by id, nothing more.
+    tools = MailTools(env.service, env.mail_store, workspace_for=lambda key: tmp_path)
+    ctx = RunContext("run_1", "mail:x:y", user_id="7", acting_as="7")
+    read = await tools._read(ctx, {"message_id": rows[1]["id"]})
+    processing = read.content["processing"]
+    assert processing["disposition"] == "duplicate"
+    assert processing["original"] == {"mailbox_id": winner.id, "message_id": rows[0]["id"],
+                                      "thread_key": f"mail:{winner.id}:"
+                                      f"{rows[0]['conversation_id']}"}
+
+    # A relay that rewrote the Message-ID: same content in another account is a copy.
+    rewritten = await _copies(env, message_id="<relay-1@relay.example>")
+    assert await env.service.ingest(winner, rewritten, folder="INBOX", uidvalidity=1, uid=5,
+                                    wake=True) == "copy"
+
+    # A claim left by a crashed ingest in another account is taken over after the lease.
+    stuck = await _copies(env, message_id="<rfq-18@client.cn>", body="Quote 5 t of 316L.")
+    real_put, failures = env.store.put, []
+    env.store.put = flaky_put
+    with pytest.raises(RuntimeError):
+        await env.service.ingest(winner, stuck, folder="INBOX", uidvalidity=1, uid=4,
+                                 wake=True)
+    env.store.put = real_put
+    assert await env.service.ingest(loser, stuck, folder="INBOX", uidvalidity=1, uid=4,
+                                    wake=True) == "copy"  # still within the lease
+    later = dt.datetime.now(dt.UTC) + dt.timedelta(seconds=CLAIM_LEASE_SECONDS + 1)
+    env.service.clock = lambda: later
+    assert await env.service.ingest(loser, stuck, folder="INBOX", uidvalidity=1, uid=4,
+                                    wake=True) == "woke"
+    taken = await env.mail_store.find_message(loser.id, "rfq-18@client.cn")
+    dropped = await env.mail_store.find_message(winner.id, "rfq-18@client.cn")
+    assert taken["disposition"] == "original" and dropped["disposition"] == "duplicate"
+    assert len([e for e in await _received(env) if "rfq-18" in e["payload"]]) == 1
+
+    # Tenant isolation: another instance's store has its own claims.
+    (tmp_path / "other").mkdir()
+    other_store = SQLiteStore(tmp_path / "other" / "handler.db")
+    try:
+        other = Env(tmp_path / "other", other_store)
+        box = await other.add_mailbox()
+        assert await other.service.ingest(box, raw, folder="INBOX", uidvalidity=1, uid=1,
+                                          wake=True) == "woke"
+        assert await other.mail_store.find_message(sales.id, "rfq-17@client.cn") is None
+    finally:
+        await other_store.close()

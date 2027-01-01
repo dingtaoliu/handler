@@ -1,5 +1,20 @@
 # Handoff: handler rebuild
 
+## 2027-01-01 Copies of one email across connected accounts (#17, not deployed)
+
+- Every copy stays in its own account, and one copy per logical message and
+  direction is processed. Rows gain `logical_id`, `content_sha256`,
+  `disposition` (`original` / `duplicate` / `revision`), `original_id` and
+  `revision_of`. The new table `mail_claims` holds a durable claim per
+  `(logical_id, direction)`. Both are added on first use, with no migration.
+  See [mailbox-integration.md](mailbox-integration.md#14b-copies-across-connected-accounts-17).
+- Mailbox event idempotency keys change from `mail:<mailbox>:<Message-ID>` to
+  `mail:<in|out>:<logical id>`. Rows stored before the change have no
+  `logical_id` and keep behaving as before (their re-fetch is a duplicate).
+- Payloads carry `processing`, and `mail_read` shows the duplicate's original
+  by id only. A changed attachment under the same Message-ID is a processed
+  `revision`.
+
 ## 2027-01-01 Versioned reusable skills (#18, not deployed)
 
 - Integrations ship skills (`Integration.skills()`, `skills.load_manifest`); a tenant

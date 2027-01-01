@@ -27,6 +27,7 @@ from ...gateway.gmail import _email_summary, reply_subject
 from ...types import Risk, new_id
 from ...uploads import sanitize_filename
 from .config import Mailbox
+from .identity import header_message_id
 from .intake import INTAKE_ID, intake_mailbox
 from .message import parse_message_file
 from .service import MailboxService, thread_key
@@ -81,6 +82,9 @@ def _summary(row: dict[str, Any]) -> dict[str, Any]:
     out["attachments"] = [{"index": a.get("index"), "filename": a.get("filename"),
                            "size": a.get("size")} for a in row.get("attachments") or []
                           if not a.get("inline")]
+    if row.get("disposition"):
+        out["disposition"] = row["disposition"]
+    out["message_id"] = header_message_id(out.get("message_id") or "")
     return out
 
 
@@ -155,6 +159,27 @@ class MailTools:
             raise ToolError(f"message not found: {ref}")
         return row
 
+    async def _processing(self, row: dict[str, Any]) -> dict[str, Any]:
+        """How this copy relates to its logical message (see identity.py). The
+        original copy is referenced by id only, and only when it is in an account
+        these tools can already read; its content is never included."""
+        out: dict[str, Any] = {"logical_id": row["logical_id"],
+                               "disposition": row.get("disposition") or "original"}
+        if row.get("revision_of"):
+            out["revision_of"] = row["revision_of"]
+        if out["disposition"] == "duplicate":
+            original = (await self.mail.get_message(row["original_id"])
+                        if row.get("original_id") else None)
+            if original is not None and original["account_id"] in await self._read_ids():
+                out["original"] = {"mailbox_id": original["account_id"],
+                                   "message_id": original["id"]}
+                if original["account_id"] != INTAKE_ID:
+                    out["original"]["thread_key"] = thread_key(original["account_id"],
+                                                               original["conversation_id"])
+            out["note"] = ("Another copy of this email (same message, same content) is the "
+                           "one processed; do not act on this copy again.")
+        return out
+
     async def _guard(self, ctx: RunContext, args: dict[str, Any], run) -> ToolResult:
         try:
             return await run(ctx, args)
@@ -178,6 +203,8 @@ class MailTools:
         else:
             out["thread_key"] = thread_key(row["account_id"], row["conversation_id"])
         out["cc"] = [a.get("address") for a in row.get("cc_addrs") or []]
+        if row.get("logical_id"):
+            out["processing"] = await self._processing(row)
         out["reply_to"] = [a.get("address") for a in row.get("reply_to") or []]
         out["in_reply_to"] = row.get("in_reply_to") or []
         out["attachments"] = [{k: a.get(k) for k in ("index", "filename", "content_type",
@@ -417,7 +444,7 @@ class MailTools:
             "sender": row.get("from_addr"),
             "sender_name": row.get("from_name"),
             "subject": row.get("subject"),
-            "message_id": row.get("message_id"),
+            "message_id": header_message_id(row.get("message_id") or ""),
             "date": row.get("date"),
         }
         return {k: v for k, v in detail.items() if v not in (None, "")}
@@ -462,7 +489,7 @@ class MailTools:
                 if reply.get("direction") == "out":  # replying to our own message
                     to = ", ".join(a["address"] for a in reply.get("to_addrs") or [])
             subject = reply_subject(subject or reply.get("subject") or "")
-            in_reply_to = f"<{reply['message_id']}>"
+            in_reply_to = f"<{header_message_id(reply['message_id'])}>"
             refs = [f"<{r}>" for r in (reply.get("refs") or [])] + [in_reply_to]
             references = " ".join(dict.fromkeys(refs))
             conversation_id = reply["conversation_id"]

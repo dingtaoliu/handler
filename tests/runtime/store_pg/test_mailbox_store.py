@@ -78,3 +78,28 @@ async def test_full_read_coverage_receipt_and_summary_on_each_backend(domain_sto
     assert saved["summary"] == "修订：316L，10吨，12月交付"
     assert await store.get_body_summary("another-thread", args[2], args[3]) is None
     assert await store.get_body_summary(args[0], args[2], "changed-digest") is None
+
+
+async def test_mail_claims_and_logical_ids(domain_store):
+    store = MailStore(domain_store)
+    conv = {"subject": "x", "norm_subject": "x", "participants": [], "last_message_at": "t"}
+    await store.add_message(row("a@x", "c1", logical_id="ml_1", content_sha256="h1"),
+                            conversation=conv, refs=["a@x"])
+    await store.add_message(row("a@x~rev-abc", "c1", id="mm_rev", logical_id="ml_2",
+                                content_sha256="h2"), conversation=conv, refs=["a@x"])
+    assert await store.logical_exists("ml_1")
+    assert set(await store.logical_ids_for_message("a@x")) == {"ml_1", "ml_2"}
+    assert (await store.logical_by_content("h1", exclude_account="mbx_2"))["logical_id"] == "ml_1"
+    assert await store.logical_by_content("h1", exclude_account="mbx_1") is None
+    won = await store.claim("ml_1", "in", account_id="mbx_1", row_id="mm_a@x",
+                            now="2027-01-01T00:00:00", stale_before="2026-12-31T23:55:00")
+    assert won and await store.claim("ml_1", "in", account_id="mbx_2", row_id="mm_b",
+                                     now="2027-01-01T00:01:00",
+                                     stale_before="2026-12-31T23:56:00") is None
+    taken = await store.claim("ml_1", "in", account_id="mbx_2", row_id="mm_b",
+                              now="2027-01-01T00:10:00", stale_before="2027-01-01T00:05:00")
+    assert taken["previous_row_id"] == "mm_a@x"
+    assert (await store.get_message("mm_a@x"))["disposition"] == "duplicate"
+    await store.finish_claim("ml_1", "in", taken["token"])
+    assert await store.claim("ml_1", "in", account_id="mbx_1", row_id="mm_a@x",
+                             now="2027-01-02T00:00:00", stale_before="2027-01-01T23:55:00") is None

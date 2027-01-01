@@ -102,10 +102,21 @@ People reply from Outlook, their phone or webmail as well as through Handler. Wi
 - **Folders.** The Sent folder is detected (the `\Sent` flag, then common names such as `Sent Items` or `已发送`) or chosen with `sent_folder` (`sent_folder_selected: true`; a chosen folder survives host changes). `GET /api/mailboxes/{id}/folders` lists the server's folders to choose from. `sent_folder: ""` forgets the choice and detects again.
 - **Cursors.** Each folder has its own cursor (UIDVALIDITY, last UID, backfill top, last success, last error). A UIDVALIDITY change restarts that folder's backfill; known messages are only re-pointed. A failing Sent folder records its error on its own cursor and the inbox keeps syncing.
 - **History vs live.** Everything already in a folder when its cursor starts is backfill: stored with `origin: "backfill"`, never an event. Turning `sync_sent` on for an account whose Sent folder was never synced starts a new cursor, so its history stays history.
-- **Events.** Each *live* outgoing message (in Sent, or from the mailbox's own address in any synced folder) is one `mail.sent` event, idempotency key `mail:<mailbox>:<Message-ID>`, so a message seen in two folders is observed once. It goes on the conversation's thread key. It starts a run only when that thread already exists (the agent has seen the conversation), subject to the wake limit; otherwise it is stored unrouted (`status: ignored`). `wake_mode: off` emits nothing.
+- **Events.** Each *live* outgoing message (in Sent, or from the mailbox's own address in any synced folder) is one `mail.sent` event, idempotency key `mail:out:<logical id>` (see 1.4b), so a message seen in two folders or two accounts is observed once. It goes on the conversation's thread key. It starts a run only when that thread already exists (the agent has seen the conversation), subject to the wake limit; otherwise it is stored unrouted (`status: ignored`). `wake_mode: off` emits nothing.
 - **No loops.** The `mail.sent` turn tells the agent to take note only: no reply, no `mail_send` or `mail_draft_reply` because of it, no notify (`notify_user_ids` is empty). Handler's own sends are stored at send time with `origin: "handler"`; the copy appended to Sent is then a duplicate and produces nothing. Every `mail_send` still waits for a human's approval.
 - **Stored fields.** Every message keeps `direction` (`in`/`out`) and `origin` (`backfill`, `live`, `resync` for mail that arrived while the folder was renumbered, `handler`). Event payloads carry both.
 - **Existing accounts.** `sync_sent` defaults to false, and then nothing changes: an INBOX-only mailbox still stores its detected Sent folder silently, with no events.
+
+### 1.4b Copies across connected accounts (#17)
+
+The same email often reaches several connected mailboxes of one tenant (sales@ and the owner in Cc, a forwarding rule, a shared alias). Every copy is kept as its own row in its own account, so per-account access is unchanged, but only one copy is processed. Code: `identity.py`, `MailboxService.ingest`, `MailStore.claim`.
+
+- **Logical id.** Each row stores `logical_id` and `content_sha256`: the Message-ID plus a digest of sender, Date header, To/Cc, subject, body text and the sha256 of every attachment. The store is per instance, so logical ids and claims are tenant-scoped.
+- **Dispositions** (`mail_messages.disposition`): `original`; `duplicate` (same Message-ID and content as a copy already stored or processed; `original_id` names the processed row); `revision` (same Message-ID, different content, e.g. a changed attachment: its own logical id, `revision_of` the earlier one, processed on its own; in an account that already holds the original it is stored under `<Message-ID>~rev-<digest>`). A forward with new instructions has its own Message-ID and is a new message.
+- **Missing or rewritten Message-IDs** are handled conservatively. Without a Message-ID, copies are correlated by content only when the Date header is present; without either, each copy is processed. A different Message-ID with identical content (a relay rewrote it) counts as a copy only when the other copy is in *another* account and the message is dated; the same content twice in one account is two sends.
+- **Claim.** A copy that would emit `mail.received` or `mail.sent` first claims `(logical_id, direction)` in `mail_claims` (an insert only one copy wins). Losers are stored with `disposition: duplicate`, `woke: false`, no event and no saved files; `ingest` returns `copy` (`PollResult.copies`). The winner puts the event with idempotency key `mail:<in|out>:<logical id>` and marks the claim `done`. Directions are claimed separately, so a message between two connected accounts is both observed (sender) and triaged (recipient).
+- **Interruptions.** A claim still `claimed` is taken over by the same row when its copy is fetched again (the folder cursor only advances after ingest), or by any copy after a lease of 5 minutes (`CLAIM_LEASE_SECONDS`); the previous holder's row becomes a duplicate. The logical idempotency key means a takeover after the event was written adds nothing. A copy over the wake limit releases its claim.
+- **Downstream.** Event payloads carry `processing: {logical_id, disposition, revision_of?}`. `mail_read` shows `processing`; a duplicate names its original by mailbox id, row id and thread key only when that account is one the tools can read, and never includes the original's content. `mail_search` results show `disposition`.
 
 There is also a flood guard, `HANDLER_MAIL_MAX_WAKES_PER_HOUR` (default 30 per mailbox). Mail over the limit is stored without waking. Runs go through the normal dispatcher, so `HANDLER_MAX_CONCURRENT` and the background-lane capacity apply. Several emails in one conversation that arrive before the run starts are handled in that one run.
 
@@ -300,6 +311,7 @@ Errors are specific: certificate not verified (with the self-signed hint), TLS v
   - backfill without wake, and bounded polls;
   - threading by headers, by subject and participant, and out of order;
   - outbound and `off` never waking, and the wake rate limit;
+  - copies across accounts (`test_intake.py`): concurrent delivery to two accounts, a retry after an interrupted event write, a changed attachment (revision), a forward, a rewritten Message-ID, a stale claim taken over after the lease, and a second tenant with its own claims;
   - sent sync (`test_sync.py`): an incoming message, a reply sent from another client, a locally sent copy and a restart give one observation per message and no outgoing send; unrouted observations; a failing chosen Sent folder leaves the inbox syncing;
   - GBK, GB18030 and RFC 2047/2231 decoding, raw 8-bit headers, and Unicode attachment names;
   - send requires approval, glob `allow` can't skip it, and changed content is refused;
@@ -311,6 +323,9 @@ Errors are specific: certificate not verified (with the self-signed hint), TLS v
 - `tests/runtime/store_pg/test_mailbox_store.py` runs the store on SQLite and Postgres.
 
 ## 6. Open items
+
+- An interrupted claim is only recovered when a copy of that message is fetched again (normally the interrupted one, whose cursor did not advance). There is no background sweep of stale claims.
+- Email intake copies (`intake` account) are archive-only and take no claim; the intake thread processes them separately.
 
 - Run identity follows the `owner_user_id` captured when a thread is created. Changing a mailbox's owner affects only new conversations.
 - There is no IMAP IDLE support. It would cut latency on servers that have IDLE, but chengmail doesn't.

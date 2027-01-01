@@ -35,6 +35,7 @@ from ...gateway.gmail import GmailError
 from ...gateway.google_oauth import OAuthError
 from .config import PRESET_DEFAULTS, PRESETS, Mailbox, MailboxCreate, MailboxTest, MailboxUpdate
 from .gmail_archive import ArchivedGmailMailbox
+from .identity import header_message_id
 from .inbox import conversation_groups, split_quoted_text
 from .message import parse_message_file
 from .transport import MailError
@@ -342,7 +343,8 @@ def mailboxes_router(service, mail_store, poller, auth: Authenticator,
             raise HTTPException(502, "attachment unavailable from mail server") from None
         except documents.ReadError:
             raise HTTPException(502, "attachment could not be read") from None
-        if parsed.message_id != row["message_id"] or not 0 <= index < len(parsed.attachments):
+        if (parsed.message_id != header_message_id(row["message_id"])
+                or not 0 <= index < len(parsed.attachments)):
             raise HTTPException(404, "attachment not found")
         return parsed.attachments[index].data
 

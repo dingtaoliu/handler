@@ -54,6 +54,7 @@ from ...run import thread_slug
 from ...settings import resolve_harness
 from ...types import Event, Lane, ThreadSpec, ThreadType, new_id, utcnow
 from .config import Mailbox, MailboxTest
+from . import identity
 from .events import EVENT_TYPE, SENT_EVENT_TYPE, THREAD_TYPE
 from .message import MailMessage, is_reply_subject, normalize_subject, parse_message_file
 from .store import MailStore
@@ -125,6 +126,7 @@ class PollResult:
     woke: int = 0
     observed: int = 0  # live outgoing messages that produced a `mail.sent` event
     duplicates: int = 0
+    copies: int = 0  # new copies of a logical message another copy processes
     skipped: int = 0  # messages that could not be read at all (logged, cursor advanced)
     folders: dict[str, dict] = field(default_factory=dict)
 
@@ -390,6 +392,7 @@ class MailboxService:
                     result.duplicates += 1
                 else:
                     result.new += 1
+                    result.copies += outcome == "copy"
                     result.woke += outcome == "woke"
                     result.observed += outcome == "observed"
             await self.mail.advance_folder(mailbox.id, folder, meta.uid)
@@ -445,8 +448,10 @@ class MailboxService:
                      uid: int | None, internaldate: datetime | None = None, wake: bool,
                      headers_only: bool = False, size: int | None = None,
                      origin: str | None = None) -> str:
-        """Store one message. Returns "duplicate", "stored", "woke" (an inbound
-        `mail.received`) or "observed" (a live outgoing `mail.sent`).
+        """Store one message. Returns "duplicate", "stored", "copy" (a live copy of a
+        logical message another copy holds the processing claim for; see
+        identity.py), "woke" (an inbound `mail.received`) or "observed" (a live
+        outgoing `mail.sent`).
 
         `wake` says the message is live (not history); `origin` is stored on the
         row ("backfill", "live", "resync", "handler"; default from `wake`).
@@ -470,11 +475,21 @@ class MailboxService:
                                                   headers_only=True)
             headers_only = unreadable = True
             parsed.body_text = unreadable_note(size if size is not None else len(raw))
+        content = identity.content_digest(parsed)
+        stored_id = parsed.message_id
         existing = await self.mail.find_message(mailbox.id, parsed.message_id)
+        if existing is not None and existing.get("content_sha256") not in (None, content):
+            # Same Message-ID, different content in this account: a revision.
+            stored_id = identity.stored_message_id(parsed.message_id, content)
+            existing = await self.mail.find_message(mailbox.id, stored_id)
         if existing is not None:
             if uid is not None and (existing.get("folder") in (None, folder)) and (
                     existing.get("uid") != uid or existing.get("uidvalidity") != uidvalidity):
                 await self.mail.relocate_message(existing["id"], folder, uidvalidity, uid)
+            if wake and existing.get("logical_id"):
+                recovered = await self._recover(mailbox, existing)
+                if recovered:
+                    return recovered
             return "duplicate"
         own = self.own_addresses(mailbox)
         outbound = (parsed.sender.address.lower() in own
@@ -487,16 +502,32 @@ class MailboxService:
         date = parsed.date_iso or (internaldate.astimezone(timezone.utc).isoformat()
                                    if internaldate else self.clock().isoformat())
         row_id = "mm_" + hashlib.sha256(
-            f"{mailbox.id}\0{parsed.message_id}".encode()).hexdigest()[:20]
+            f"{mailbox.id}\0{stored_id}".encode()).hexdigest()[:20]
+        ident = await identity.resolve(self.mail, mailbox.id, row_id, parsed, content)
         should_wake = (wake and direction == "in" and mailbox.enabled
                        and mailbox.wake_mode in ("triage", "full"))
+        # A live message a person sent from another client: an observation only.
+        observe = (wake and direction == "out" and origin != "handler" and mailbox.sync_sent
+                   and mailbox.enabled and mailbox.wake_mode in ("triage", "full"))
+        claim = None
+        disposition = "revision" if ident.revision_of else "original"
+        original_id = None
+        if should_wake or observe:
+            claim = await self._claim(mailbox, ident.logical_id, direction, row_id)
+            if claim is None:
+                # Another copy of this logical message is (being) processed.
+                should_wake = observe = False
+                disposition = "duplicate"
+                held = await self.mail.get_claim(ident.logical_id, direction)
+                original_id = held["row_id"] if held else None
+        elif await self.mail.logical_exists(ident.logical_id):
+            disposition = "duplicate"
         if should_wake and not self._wake_allowed(mailbox):
             logger.warning("mailbox wake limit reached; stored without waking",
                            extra={"mailbox": mailbox.id, "limit": self.max_wakes_per_hour})
             should_wake = False
-        # A live message a person sent from another client: an observation only.
-        observe = (wake and direction == "out" and origin != "handler" and mailbox.sync_sent
-                   and mailbox.enabled and mailbox.wake_mode in ("triage", "full"))
+            await self.mail.release_claim(ident.logical_id, direction, claim["token"])
+            claim = None
         route = False
         if observe and await self.store.get_thread(key) is not None:
             route = self._wake_allowed(mailbox)
@@ -508,11 +539,11 @@ class MailboxService:
         saved_dir = None
         if should_wake and self.workspace_sync is not None:
             saved_dir, attachments = await self._save_files(mailbox, key, parsed, date,
-                                                            attachments)
+                                                            attachments, content)
         row = {
             "id": row_id, "account_id": mailbox.id, "conversation_id": conversation_id,
             "folder": folder, "uidvalidity": uidvalidity, "uid": uid,
-            "message_id": parsed.message_id, "subject": parsed.subject,
+            "message_id": stored_id, "subject": parsed.subject,
             "from_addr": parsed.sender.address, "from_name": parsed.sender.name,
             "to_addrs": _addr_list(parsed.to), "cc_addrs": _addr_list(parsed.cc),
             "reply_to": _addr_list(parsed.reply_to), "in_reply_to": parsed.in_reply_to,
@@ -520,6 +551,9 @@ class MailboxService:
             "body_text": parsed.body_text, "body_truncated": parsed.body_truncated,
             "attachments": attachments, "size": size if size is not None else len(raw),
             "saved_dir": saved_dir, "woke": should_wake or route,
+            "logical_id": ident.logical_id, "content_sha256": content,
+            "disposition": disposition, "original_id": original_id,
+            "revision_of": ident.revision_of,
         }
         inserted = await self.mail.add_message(
             row, conversation={"subject": parsed.subject,
@@ -528,30 +562,87 @@ class MailboxService:
             refs=[parsed.message_id, *parsed.parent_ids])
         if not inserted:
             return "duplicate"
-        if not (should_wake or observe):
+        if claim is None:
+            if disposition == "duplicate" and wake:
+                logger.info("mail copy stored; another copy is processed", extra={
+                    "mailbox": mailbox.id, "logical_id": ident.logical_id,
+                    "original": original_id})
+                return "copy"
             return "stored"
+        return await self._emit(mailbox, row, claim, route=route, headers_only=headers_only,
+                                unreadable=unreadable)
+
+    async def _claim(self, mailbox: Mailbox, logical_id: str, direction: str,
+                     row_id: str) -> dict | None:
+        now = self.clock()
+        stale = now - timedelta(seconds=identity.CLAIM_LEASE_SECONDS)
+        claim = await self.mail.claim(logical_id, direction, account_id=mailbox.id,
+                                      row_id=row_id, now=now.isoformat(),
+                                      stale_before=stale.isoformat())
+        if claim and claim["previous_row_id"]:
+            logger.warning("interrupted mail claim taken over", extra={
+                "mailbox": mailbox.id, "logical_id": logical_id,
+                "previous": claim["previous_row_id"], "row": row_id})
+        return claim
+
+    async def _recover(self, mailbox: Mailbox, row: dict[str, Any]) -> str | None:
+        """Finish an interrupted claim when a copy is delivered again: the claim
+        is still 'claimed' and either belongs to this row or is past its lease."""
+        direction = row["direction"]
+        held = await self.mail.get_claim(row["logical_id"], direction)
+        if held is None or held["status"] != "claimed":
+            return None
+        claim = await self._claim(mailbox, row["logical_id"], direction, row["id"])
+        if claim is None:
+            return None
+        full = await self.mail.get_message(row["id"]) or row
+        full["disposition"] = ("revision" if full.get("revision_of") else "original")
+        full["original_id"] = None
+        await self.mail.set_disposition(row["id"], full["disposition"], None)
+        route = direction == "in" or await self.store.get_thread(
+            thread_key(mailbox.id, full["conversation_id"])) is not None
+        unreadable = (full.get("body_text") or "").startswith("[Message too large to read")
+        return await self._emit(mailbox, full, claim, route=route, headers_only=unreadable,
+                                unreadable=unreadable)
+
+    async def _emit(self, mailbox: Mailbox, row: dict[str, Any], claim: dict, *, route: bool,
+                    headers_only: bool, unreadable: bool) -> str:
+        """Put the claimed copy's event (idempotent per logical message) and mark
+        the claim done. Returns "woke" or "observed"."""
+        direction = row["direction"]
+        conversation_id = row["conversation_id"]
+        key = thread_key(mailbox.id, conversation_id)
         conversation = await self.mail.get_conversation(mailbox.id, conversation_id) or {}
+        body = row.get("body_text") or ""
+        processing = {"logical_id": row["logical_id"], "disposition": row["disposition"]}
+        if row.get("revision_of"):
+            processing["revision_of"] = row["revision_of"]
         payload = {
             "mailbox_id": mailbox.id, "mailbox_email": mailbox.email,
             "mailbox_label": mailbox.label, "wake_mode": mailbox.wake_mode,
-            "id": row_id, "message_id": parsed.message_id,
-            "direction": direction, "origin": origin,
+            "id": row["id"], "message_id": identity.header_message_id(row["message_id"]),
+            "direction": direction, "origin": row.get("origin"),
             "conversation_id": conversation_id,
             "conversation_messages": conversation.get("message_count", 1),
-            "subject": parsed.subject, "from": parsed.sender.as_dict(),
-            "to": _addr_list(parsed.to), "cc": _addr_list(parsed.cc), "date": date,
-            "folder": folder, "body_text": parsed.body_text[:MAX_EVENT_BODY_CHARS],
-            "body_truncated": len(parsed.body_text) > MAX_EVENT_BODY_CHARS
-            or parsed.body_truncated,
+            "subject": row.get("subject") or "",
+            "from": {"name": row.get("from_name") or "", "address": row.get("from_addr") or ""},
+            "to": row.get("to_addrs") or [], "cc": row.get("cc_addrs") or [],
+            "date": row.get("date"),
+            "folder": row.get("folder"), "body_text": body[:MAX_EVENT_BODY_CHARS],
+            "body_truncated": len(body) > MAX_EVENT_BODY_CHARS
+            or bool(row.get("body_truncated")),
             "headers_only": headers_only, "unreadable": unreadable,
-            "attachments": attachments,
-            "workspace_dir": saved_dir,
+            "attachments": row.get("attachments") or [],
+            "workspace_dir": row.get("saved_dir"),
+            "processing": processing,
             # Nobody is notified about mail they sent themselves.
             "notify_user_ids": mailbox.notify_targets if direction == "in" else [],
         }
+        # Keyed on the logical message, so a copy in another account or a retry
+        # after an interruption can never put a second event.
         event = Event(type=EVENT_TYPE if direction == "in" else SENT_EVENT_TYPE,
                       source="mailbox", payload=payload,
-                      idempotency_key=f"mail:{mailbox.id}:{parsed.message_id}",
+                      idempotency_key=f"mail:{direction}:{row['logical_id']}",
                       thread_key=key, user_id=mailbox.owner_user_id)
         harness = "codex"
         if self.settings is not None:
@@ -562,12 +653,15 @@ class MailboxService:
             # Stored on the conversation's thread key; routed (a run) only when the
             # agent already has that thread.
             await self.store.put(event, spec if route else None)
+            await self.mail.finish_claim(row["logical_id"], direction, claim["token"])
             logger.info("mail sent observed", extra={"mailbox": mailbox.id,
                                                      "thread_key": key, "routed": route})
             return "observed"
         await self.store.put(event, spec)
+        await self.mail.finish_claim(row["logical_id"], direction, claim["token"])
         logger.info("mail received", extra={"mailbox": mailbox.id, "thread_key": key,
-                                            "attachments": len(attachments)})
+                                            "logical_id": row["logical_id"],
+                                            "attachments": len(payload["attachments"])})
         return "woke"
 
     def folder_for(self, mailbox: Mailbox, date: str, message_id: str, subject: str) -> str:
@@ -576,9 +670,12 @@ class MailboxService:
         return f"mail/{mailbox.id}/{date[:10]}-{digest}"
 
     async def _save_files(self, mailbox: Mailbox, key: str, parsed: MailMessage, date: str,
-                          attachments: list[dict]) -> tuple[str, list[dict]]:
+                          attachments: list[dict], content: str = "") -> tuple[str, list[dict]]:
         slug = thread_slug(key)
         folder = self.folder_for(mailbox, date, parsed.message_id, parsed.subject)
+        existing = await self.mail.find_message(mailbox.id, parsed.message_id)
+        if existing is not None and existing.get("saved_dir") == folder:
+            folder += f"-r{content[:8]}"  # a revision keeps the original's files intact
         if parsed.body_truncated or len(parsed.body_text) > MAX_EVENT_BODY_CHARS:
             await self.workspace_sync.put_file(slug, f"{folder}/body.txt",
                                                parsed.body_text.encode())

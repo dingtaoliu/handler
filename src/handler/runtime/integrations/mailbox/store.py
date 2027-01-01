@@ -17,6 +17,7 @@ from typing import Any
 
 from ...types import new_id, utcnow
 from .config import Mailbox, mailbox_from_row
+from .identity import REVISION_MARK
 
 POLL_KIND = "mailbox.poll"  # the host timer kind (one row per enabled mailbox)
 
@@ -25,9 +26,19 @@ ADDED_COLUMNS = [("mail_accounts", "error_notified_at", "TEXT"),
                  ("mail_folders", "checked_at", "TEXT"),
                  ("mail_folders", "last_error", "TEXT"),
                  ("mail_folders", "last_error_at", "TEXT"),
-                 ("mail_messages", "origin", "TEXT")]
+                 ("mail_messages", "origin", "TEXT"),
+                 ("mail_messages", "logical_id", "TEXT"),
+                 ("mail_messages", "content_sha256", "TEXT"),
+                 ("mail_messages", "disposition", "TEXT"),
+                 ("mail_messages", "original_id", "TEXT"),
+                 ("mail_messages", "revision_of", "TEXT")]
+# Indexes on added columns (created after the columns exist).
+ADDED_INDEXES = """
+CREATE INDEX IF NOT EXISTS mail_messages_logical ON mail_messages (logical_id);
+CREATE INDEX IF NOT EXISTS mail_messages_content ON mail_messages (content_sha256);
+"""
 PG_ADDED = "\n".join(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {declaration};"
-                     for table, column, declaration in ADDED_COLUMNS)
+                     for table, column, declaration in ADDED_COLUMNS) + ADDED_INDEXES
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS mail_accounts (
@@ -117,6 +128,21 @@ CREATE TABLE IF NOT EXISTS mail_drafts (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+-- One processing claim per logical message and direction in this tenant (see
+-- identity.py). The winner emits the event; other copies are stored as
+-- duplicates. A claim left 'claimed' by an interrupted ingest is taken over.
+CREATE TABLE IF NOT EXISTS mail_claims (
+    logical_id TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    row_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    token TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 1,
+    claimed_at TEXT NOT NULL,
+    done_at TEXT,
+    PRIMARY KEY (logical_id, direction)
+);
 CREATE TABLE IF NOT EXISTS mail_body_reads (
     thread_key TEXT NOT NULL,
     run_id TEXT NOT NULL,
@@ -149,7 +175,8 @@ MESSAGE_COLUMNS = (
     "id", "account_id", "conversation_id", "folder", "uidvalidity", "uid", "message_id",
     "subject", "from_addr", "from_name", "to_addrs", "cc_addrs", "reply_to", "in_reply_to",
     "refs", "date", "direction", "origin", "body_text", "body_truncated", "attachments", "size",
-    "saved_dir", "woke", "created_at")
+    "saved_dir", "woke", "created_at", "logical_id", "content_sha256", "disposition",
+    "original_id", "revision_of")
 JSON_COLUMNS = {"to_addrs", "cc_addrs", "reply_to", "in_reply_to", "refs", "attachments",
                 "participants", "fields"}
 SUMMARY_COLUMNS = tuple(c for c in MESSAGE_COLUMNS if c != "body_text")
@@ -373,7 +400,7 @@ class MailStore:
                                           "mail_full_read_receipts")]
                            + [(f"DELETE FROM {table} WHERE account_id = ?", (mailbox_id,))
                             for table in ("mail_messages", "mail_refs", "mail_conversations",
-                                          "mail_folders", "mail_drafts")]
+                                          "mail_folders", "mail_drafts", "mail_claims")]
                            + [("DELETE FROM mail_accounts WHERE id = ?", (mailbox_id,))]
                            + (self._store.due_statements(POLL_KIND, mailbox_id, None)
                               if hasattr(self._store, "due_statements") else []))
@@ -580,6 +607,87 @@ class MailStore:
              _now())))
         return await self._script(statements, require_first_write=True)
 
+    # ── logical identity and processing claims (identity.py) ───────────────
+
+    async def logical_exists(self, logical_id: str) -> bool:
+        return bool(await self._query(
+            "SELECT 1 FROM mail_messages WHERE logical_id = ? LIMIT 1", (logical_id,)))
+
+    async def logical_by_content(self, content: str, *,
+                                 exclude_account: str) -> dict[str, Any] | None:
+        """The earliest copy in another account with exactly this content."""
+        rows = await self._query(
+            "SELECT logical_id, message_id, account_id FROM mail_messages "
+            "WHERE content_sha256 = ? AND account_id <> ? AND logical_id IS NOT NULL "
+            "ORDER BY created_at, id LIMIT 1", (content, exclude_account))
+        return rows[0] if rows else None
+
+    async def logical_ids_for_message(self, message_id: str) -> list[str]:
+        """Logical ids already stored under this Message-ID, newest first."""
+        prefix = message_id + REVISION_MARK
+        rows = await self._query(
+            "SELECT logical_id, MAX(created_at) AS latest FROM mail_messages "
+            "WHERE (message_id = ? OR substr(message_id, 1, ?) = ?) "
+            "AND logical_id IS NOT NULL GROUP BY logical_id ORDER BY latest DESC",
+            (message_id, len(prefix), prefix))
+        return [row["logical_id"] for row in rows]
+
+    async def get_claim(self, logical_id: str, direction: str) -> dict[str, Any] | None:
+        rows = await self._query(
+            "SELECT * FROM mail_claims WHERE logical_id = ? AND direction = ?",
+            (logical_id, direction))
+        return rows[0] if rows else None
+
+    async def claim(self, logical_id: str, direction: str, *, account_id: str, row_id: str,
+                    now: str, stale_before: str) -> dict[str, Any] | None:
+        """Claim the processing of one logical message. Returns the claim (with
+        `token` and `previous_row_id` when taken over) or None if another copy
+        holds it (fresh, or already done).
+
+        Atomic on both backends: an insert that only one copy wins, or a
+        compare-and-swap on the token of a claim that is still 'claimed' and
+        either ours (this very row, retried) or older than the lease."""
+        token = new_id("mclaim")
+        if await self._execute(
+                "INSERT INTO mail_claims (logical_id, direction, account_id, row_id, status, "
+                "token, claimed_at) VALUES (?,?,?,?,'claimed',?,?) "
+                "ON CONFLICT (logical_id, direction) DO NOTHING",
+                (logical_id, direction, account_id, row_id, token, now)):
+            return {"token": token, "previous_row_id": None}
+        current = await self.get_claim(logical_id, direction)
+        if current is None or current["status"] != "claimed" or not (
+                current["row_id"] == row_id or current["claimed_at"] < stale_before):
+            return None
+        if not await self._execute(
+                "UPDATE mail_claims SET account_id = ?, row_id = ?, token = ?, claimed_at = ?, "
+                "attempts = attempts + 1 WHERE logical_id = ? AND direction = ? "
+                "AND token = ? AND status = 'claimed'",
+                (account_id, row_id, token, now, logical_id, direction, current["token"])):
+            return None
+        previous = current["row_id"] if current["row_id"] != row_id else None
+        if previous:
+            await self._execute(
+                "UPDATE mail_messages SET disposition = 'duplicate', original_id = ?, "
+                "woke = 0 WHERE id = ?", (row_id, previous))
+        return {"token": token, "previous_row_id": previous}
+
+    async def set_disposition(self, row_id: str, disposition: str,
+                              original_id: str | None) -> None:
+        await self._execute(
+            "UPDATE mail_messages SET disposition = ?, original_id = ? WHERE id = ?",
+            (disposition, original_id, row_id))
+
+    async def finish_claim(self, logical_id: str, direction: str, token: str) -> None:
+        await self._execute(
+            "UPDATE mail_claims SET status = 'done', done_at = ? WHERE logical_id = ? "
+            "AND direction = ? AND token = ?", (_now(), logical_id, direction, token))
+
+    async def release_claim(self, logical_id: str, direction: str, token: str) -> None:
+        """Give a claim up (the copy will not be processed), so another copy may."""
+        await self._execute(
+            "DELETE FROM mail_claims WHERE logical_id = ? AND direction = ? AND token = ?",
+            (logical_id, direction, token))
+
     async def set_saved_dir(self, row_id: str, saved_dir: str) -> None:
         await self._execute("UPDATE mail_messages SET saved_dir = ? WHERE id = ?",
                             (saved_dir, row_id))
@@ -709,3 +817,4 @@ def _sqlite_schema(db) -> None:
         existing = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
         if column not in existing:
             db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
+    db.executescript(ADDED_INDEXES)
