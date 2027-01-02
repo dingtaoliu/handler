@@ -51,7 +51,7 @@ Use an authenticated GitHub connection to read and update the project. With GitH
 5. When implementation and automated checks are complete, commit, push the branch and post a handoff comment on the issue with:
    - the design and code pointers;
    - the verification results;
-   - test steps for the owner, with prerequisites, expected results, the seed command and the sample records;
+   - test steps for the owner, with prerequisites, expected results, the `dev-data reset` command and the sample records;
    - any remaining blockers;
    - the branch name and commit SHA, or the pull request link.
 6. Merge into `main` (next section) and set the item to **Done**. State the merge and the deployment status separately.
@@ -70,18 +70,18 @@ During triage, include a focused check and its working directory in the issue’
 
 ### Test locally
 
-This applies to `manual-test` issues, and to any work the owner wants to try before it merges. The owner verifies the feature through the dev servers. Run both servers from the same feature or integration worktree. For Hephaestus that is `pdm run dev` in `backend` and `npm run dev` in `frontend`, on ports other than the owner's 5000 and 5173 unless the owner asks otherwise. In the handoff, give the worktree to run, the app URL and the sample records to open.
+This applies to `manual-test` issues, and to any work the owner wants to try before it merges. The owner verifies the feature through the dev servers. Run both servers from the same feature or integration worktree. For Hephaestus that is `pdm run dev` in `backend` and `npm run dev` in `frontend`. In the handoff, give the worktree to run, the app URL and the sample records to open.
 
-- **Seeds.** Use the owner's existing local test database. Once the required schema is active, the feature agent prepares and runs a seed for the issue. Use recognizable records with stable keys, so rerunning the seed keeps unrelated data and creates no duplicates. Record the seed command and the record names in the issue.
-- **Schema.** Before seeding, check that the worktree supports the database's current Alembic revision. If it does, the feature agent can seed and start the dev servers for the owner. If the issue needs a migration, the integration chat applies it to the shared database from the selected test worktree before the feature agent seeds. Agents never run migrations against the shared dev database themselves; automated tests use the SQLite test config.
-- **Several migrations from the same base.** The integration chat assembles an integration worktree, reorders the migrations into a single head and applies that chain once. The owner then verifies each issue against the combined build with its own sample records. If the changes cannot share a compatible schema, test them one after another, and agree on how to switch the database before doing anything that could lose test data.
+- **Own database and ports.** Each worktree has its own Postgres database (`hephaestus_issue_<n>`) and dev ports, written to `.env.worktree` by `wt create` (`wt env` adds it to an older worktree). The dev servers, migrations and `dev-data` read it. The owner's primary checkout uses the shared `hephaestus` database on ports 5000 and 5173.
+- **Test data is code.** `pdm run dev-data reset base <scenario>…` in `backend` rebuilds the worktree's database from its own models and migrations and loads the named scenarios; `pdm run dev-data list` shows them. Records an issue needs go in a new scenario, `issue-<n>-<topic>`, under `backend/src/api_server/dev_data/scenarios/`, with recognizable records and stable keys so loading it twice creates no duplicates. Never create test data by hand that the owner has to keep.
+- **Schema.** `dev-data reset` builds the checkout's schema, so a migration needs no coordination. Agents never touch the shared `hephaestus` database (`dev-data` refuses it without `--yes-shared`). Automated tests use the SQLite test config; `pdm run test-pg` runs the Postgres tier on throwaway copies.
+- **Several issues together.** The integration chat assembles an integration worktree, reorders migrations into a single head, and resets its database with every issue's scenario. The owner then verifies each issue against the combined build with its own sample records.
 
 ### Integrate and deploy
 
 One chat thread, designated by the owner, is the integration chat. It:
 
 - deploys releases;
-- coordinates the shared local test database and its migrations;
 - integrates branches that cannot merge on their own (conflicts, migrations from the same base, changes spanning both repos);
 - records merge and deployment outcomes in the relevant issues.
 
